@@ -1,623 +1,464 @@
-// A tiny spreadsheet evaluator for make.fun's formula subset (SPEC.md).
-// Reads /input/<id>/workbook.txt, writes /output/<id>/values.txt for each instance.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-
-const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-// ---------- value model ----------
-// value: number | string | boolean | null (blank) | ErrorCode
-type Err = { __err: string };
-const isErr = (v: unknown): v is Err => typeof v === 'object' && v !== null && '__err' in v;
-const err = (code: string): Err => ({ __err: code });
-const E_DIV0 = err('#DIV/0!');
-const E_VALUE = err('#VALUE!');
-const E_REF = err('#REF!');
-const E_NAME = err('#NAME?');
-const E_NA = err('#N/A');
-const E_NUM = err('#NUM!');
-const E_CIRC = err('#CIRC!');
-
-// ---------- workbook ----------
-interface Cell { ref: string; formula: string; }
-
-function parseWorkbook(text: string): Cell[] {
-  const cells: Cell[] = [];
-  for (const raw of text.split('\n')) {
-    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-    if (line === '') continue;
-    const tab = line.indexOf('\t');
-    if (tab < 0) continue;
-    const ref = line.slice(0, tab);
-    const typed = line.slice(tab + 1);
-    if (!/^[A-Za-z]+[0-9]+$/.test(ref)) continue;
-    cells.push({ ref: ref.toUpperCase(), formula: typed });
-  }
-  return cells;
+const I=process.env.MAKEFUN_INPUT_DIR??'/input';
+const O=process.env.MAKEFUN_OUTPUT_DIR??'/output';
+type V=number|string|boolean|null|{e:string};
+const isE=(v:any):v is {e:string}=>typeof v==='object'&&v!==null&&!Array.isArray(v)&&'e' in v;
+const E=(c:string):V=>({e:c});
+const errV=(v:V):boolean=>isE(v);
+function num(v:V):number|null{
+ if(typeof v==='number')return isFinite(v)?v:null;
+ if(typeof v==='boolean')return v?1:0;
+ if(v===null)return 0;
+ if(typeof v==='string'){
+  const t=v.trim();
+  if(t==='')return 0;
+  if(t.toLowerCase()==='true')return 1;
+  if(t.toLowerCase()==='false')return 0;
+  if(/^[+-]?\d+(\.\d+)?$/.test(t))return parseFloat(t);
+  if(/^[+-]?\d+(\.\d+)?[eE][+-]?\d+$/.test(t))return parseFloat(t);
+  const n=Number(t);
+  return t!==''&&isFinite(n)?n:null;
+ }
+ return null;
 }
-
-// ---------- tokenizer ----------
-type Tok =
-  | { t: 'num'; v: number }
-  | { t: 'str'; v: string }
-  | { t: 'bool'; v: boolean }
-  | { t: 'ref'; v: string }
-  | { t: 'rng'; a: string; b: string }
-  | { t: 'op'; v: string }
-  | { t: 'lp' }
-  | { t: 'rp' }
-  | { t: 'comma' }
-  | { t: 'colon' }
-  | { t: 'perc' };
-
-function tokenize(src: string): Tok[] {
-  const out: Tok[] = [];
-  let i = 0;
-  const n = src.length;
-  while (i < n) {
-    const c = src[i];
-    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { i++; continue; }
-    if (c === '(') { out.push({ t: 'lp' }); i++; continue; }
-    if (c === ')') { out.push({ t: 'rp' }); i++; continue; }
-    if (c === ',') { out.push({ t: 'comma' }); i++; continue; }
-    if (c === ':') { out.push({ t: 'colon' }); i++; continue; }
-    if (c === '%') { out.push({ t: 'perc' }); i++; continue; }
-    if (c === '"') {
-      let s = '';
-      i++;
-      while (i < n && src[i] !== '"') {
-        if (src[i] === '\\' && i + 1 < n) { s += src[i + 1]; i += 2; continue; }
-        s += src[i]; i++;
-      }
-      i++;
-      out.push({ t: 'str', v: s });
-      continue;
-    }
-    if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(src[i + 1] ?? ''))) {
-      let j = i;
-      while (j < n && /[0-9]/.test(src[j])) j++;
-      if (src[j] === '.') { j++; while (j < n && /[0-9]/.test(src[j])) j++; }
-      if (src[j] === 'e' || src[j] === 'E') {
-        j++;
-        if (src[j] === '+' || src[j] === '-') j++;
-        while (j < n && /[0-9]/.test(src[j])) j++;
-      }
-      out.push({ t: 'num', v: parseFloat(src.slice(i, j)) });
-      i = j;
-      continue;
-    }
-    if (/[A-Za-z_\$]/.test(c)) {
-      let j = i;
-      while (j < n && /[A-Za-z0-9_\$]/.test(src[j])) j++;
-      const word = src.slice(i, j);
-      // range?
-      if (src[j] === ':') {
-        let k = j + 1;
-        while (k < n && /[A-Za-z0-9_\$]/.test(src[k])) k++;
-        if (k > j + 1) {
-          out.push({ t: 'rng', a: word, b: src.slice(j + 1, k) });
-          i = k;
-          continue;
-        }
-      }
-      if (/^[A-Za-z]+[0-9]+$/.test(word)) { out.push({ t: 'ref', v: word.toUpperCase() }); i = j; continue; }
-      if (/^(TRUE|FALSE)$/i.test(word)) { out.push({ t: 'bool', v: /^TRUE$/i.test(word) }); i = j; continue; }
-      out.push({ t: 'str', v: word });
-      i = j;
-      continue;
-    }
-    if ('+-*/^&<>=<>='.includes(c)) {
-      let two = src.slice(i, i + 2);
-      if (two === '<=' || two === '>=' || two === '<>') { out.push({ t: 'op', v: two }); i += 2; continue; }
-      out.push({ t: 'op', v: c }); i++; continue;
-    }
-    i++;
-  }
-  return out;
+function cmp(a:V,b:V):number{
+ const an=num(a),bn=num(b);
+ if(an!==null&&bn!==null)return an-bn;
+ const as=typeof a==='string'?a:(a===null?'':String(a));
+ const bs=typeof b==='string'?b:(b===null?'':String(b));
+ return as.localeCompare(bs);
 }
-
-// ---------- parser (recursive descent) ----------
-// AST nodes
-interface NumNode { k: 'num'; v: number }
-interface StrNode { k: 'str'; v: string }
-interface BoolNode { k: 'bool'; v: boolean }
-interface RefNode { k: 'ref'; v: string }
-interface RangeNode { k: 'rng'; a: string; b: string }
-interface CallNode { k: 'call'; name: string; args: Ast[] }
-interface BinNode { k: 'bin'; op: string; l: Ast; r: Ast }
-interface UnNode { k: 'un'; op: string; a: Ast }
-type Ast = NumNode | StrNode | BoolNode | RefNode | RangeNode | CallNode | BinNode | UnNode;
-
-class Parser {
-  p = 0;
-  constructor(public toks: Tok[]) {}
-  peek(): Tok | null { return this.toks[this.p] ?? null; }
-  next(): Tok | null { return this.toks[this.p++] ?? null; }
-  expect(t: string): Tok | null {
-    const k = this.peek();
-    if (k && ((k as any).t ?? (k as any).v) === t) return this.next();
-    return null;
-  }
-  parseExpr(): Ast { return this.parseCmp(); }
-  parseCmp(): Ast {
-    let l = this.parseConcat();
-    for (;;) {
-      const k = this.peek();
-      if (k && k.t === 'op' && (k.v === '<' || k.v === '>' || k.v === '<=' || k.v === '>=' || k.v === '<>' || k.v === '=')) {
-        this.next();
-        const r = this.parseConcat();
-        l = { k: 'bin', op: k.v, l, r };
-      } else break;
-    }
-    return l;
-  }
-  parseConcat(): Ast {
-    let l = this.parseAdd();
-    for (;;) {
-      const k = this.peek();
-      if (k && k.t === 'op' && k.v === '&') {
-        this.next();
-        const r = this.parseAdd();
-        l = { k: 'bin', op: '&', l, r };
-      } else break;
-    }
-    return l;
-  }
-  parseAdd(): Ast {
-    let l = this.parseMul();
-    for (;;) {
-      const k = this.peek();
-      if (k && k.t === 'op' && (k.v === '+' || k.v === '-')) {
-        this.next();
-        const r = this.parseMul();
-        l = { k: 'bin', op: k.v, l, r };
-      } else break;
-    }
-    return l;
-  }
-  parseMul(): Ast {
-    let l = this.parsePow();
-    for (;;) {
-      const k = this.peek();
-      if (k && k.t === 'op' && (k.v === '*' || k.v === '/')) {
-        this.next();
-        const r = this.parsePow();
-        l = { k: 'bin', op: k.v, l, r };
-      } else break;
-    }
-    return l;
-  }
-  parsePow(): Ast {
-    const l = this.parseUnary();
-    const k = this.peek();
-    if (k && k.t === 'op' && k.v === '^') {
-      this.next();
-      const r = this.parsePow();
-      return { k: 'bin', op: '^', l, r };
-    }
-    return l;
-  }
-  parseUnary(): Ast {
-    const k = this.peek();
-    if (k && k.t === 'op' && (k.v === '-' || k.v === '+')) {
-      this.next();
-      const a = this.parseUnary();
-      return { k: 'un', op: k.v, a };
-    }
-    return this.parsePercent();
-  }
-  parsePercent(): Ast {
-    const a = this.parsePrimary();
-    if (this.peek()?.t === 'perc') {
-      this.next();
-      return { k: 'call', name: '%', args: [a] };
-    }
-    return a;
-  }
-  parsePrimary(): Ast {
-    const k = this.next();
-    if (!k) return { k: 'num', v: 0 };
-    if (k.t === 'num') return { k: 'num', v: k.v };
-    if (k.t === 'str') return { k: 'str', v: k.v };
-    if (k.t === 'bool') return { k: 'bool', v: k.v };
-    if (k.t === 'ref') return { k: 'ref', v: k.v };
-    if (k.t === 'rng') return { k: 'rng', a: k.a, b: k.b };
-    if (k.t === 'lp') {
-      const e = this.parseExpr();
-      this.expect('rp');
-      return e;
-    }
-    if (k.t === 'op') {
-      // unary handled elsewhere; treat stray as 0
-      return { k: 'num', v: 0 };
-    }
-    if (k.t === 'str') return { k: 'str', v: k.v };
-    return { k: 'num', v: 0 };
-  }
-  parseCall(): Ast {
-    // identifier followed by (
-    const k = this.peek();
-    if (k && k.t === 'str') {
-      this.next();
-      if (this.peek()?.t === 'lp') {
-        this.next();
-        const args: Ast[] = [];
-        if (this.peek()?.t !== 'rp') {
-          args.push(this.parseExpr());
-          while (this.peek()?.t === 'comma') { this.next(); args.push(this.parseExpr()); }
-        }
-        this.expect('rp');
-        return { k: 'call', name: k.v.toUpperCase(), args };
-      }
-      return { k: 'str', v: k.v };
-    }
-    return this.parseExpr();
-  }
+function fmtNum(n:number):string{
+ if(Number.isInteger(n)&&Math.abs(n)<1e21)return n.toString();
+ return String(n);
 }
-
-// ---------- reference helpers ----------
-function colToNum(c: string): number {
-  let n = 0;
-  for (const ch of c) n = n * 26 + (ch.charCodeAt(0) - 64);
-  return n;
+function fmt(v:V):string{
+ if(errV(v))return v.e;
+ if(typeof v==='boolean')return v?'TRUE':'FALSE';
+ if(v===null)return '0';
+ if(typeof v==='number')return fmtNum(v);
+ try{return JSON.stringify(String(v));}catch{return JSON.stringify(''+v);}
 }
-function numToCol(n: number): string {
-  let s = '';
-  while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); }
-  return s;
+const A1=/^([A-Z]+)([0-9]+)$/;
+function refParts(r:string):{c:number;r:number}|null{
+ const m=A1.exec(r);
+ if(!m)return null;
+ let c=0;for(const ch of m[1])c=c*26+(ch.charCodeAt(0)-64);
+ return {c:parseInt(m[2],10),r};
 }
-function splitRef(ref: string): { col: string; row: number } {
-  const m = /^([A-Z]+)([0-9]+)$/.exec(ref);
-  return { col: m![1], row: parseInt(m![2], 10) };
+function colName(c:number):string{
+ let s='';while(c>0){const m=(c-1)%26;s=String.fromCharCode(65+m)+s;c=(c-1-m)/26;}
+ return s;
 }
-function expandRange(a: string, b: string): string[] {
-  const ca = splitRef(a), cb = splitRef(b);
-  const c1 = colToNum(ca.col), c2 = colToNum(cb.col);
-  const r1 = ca.row, r2 = cb.row;
-  const out: string[] = [];
-  for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++)
-    for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++)
-      out.push(numToCol(c) + r);
-  return out;
+function shiftRef(r:string,dr:number,dc:number):string{
+ const p=refParts(r);if(!p)return r;
+ const nc=Math.max(1,p.c+dc),nr=Math.max(1,p.r+dr);
+ return colName(nc)+nr;
 }
-
-// ---------- evaluator ----------
-interface Sheet {
-  cells: Map<string, Cell>;
-  values: Map<string, unknown>;
-  order: string[];
+function parseRange(s:string):{a:string;b:string}|null{
+ const m=/^([A-Z]+[0-9]+):([A-Z]+[0-9]+)$/.exec(s.trim());
+ if(!m)return null;
+ return {a:m[1],b:m[2]};
 }
-
-function toNumber(v: unknown): number | Err {
-  if (isErr(v)) return v;
-  if (v === null || v === undefined) return 0;
-  if (typeof v === 'boolean') return v ? 1 : 0;
-  if (typeof v === 'number') return v;
-  if (typeof v === 'string') {
-    const s = v.trim();
-    if (s === '') return 0;
-    if (/^-?[0-9]+(\.[0-9]+)?$/.test(s) || /^-?[0-9]+\.[0-9]+e[-+]?[0-9]+$/i.test(s)) return parseFloat(s);
-    return E_VALUE;
+function inRange(ref:string,rg:{a:string;b:string}):boolean{
+ const p=refParts(ref),a=refParts(rg.a),b=refParts(rg.b);
+ if(!p||!a||!b)return false;
+ return p.c>=a.c&&p.c<=b.c&&p.r>=a.r&&p.r<=b.r;
+}
+function expandRange(rg:{a:string;b:string}):string[]{
+ const a=refParts(rg.a),b=refParts(rg.b);if(!a||!b)return[];
+ const out:string[]=[];
+ for(let r=a.r;r<=b.r;r++)for(let c=a.c;c<=b.c;c++)out.push(colName(c)+r);
+ return out;
+}
+function isRange(s:string):boolean{return /^[A-Z]+[0-9]+:[A-Z]+[0-9]+$/.test(s.trim());}
+function isRef(s:string):boolean{return A1.test(s.trim());}
+function tokenize(s:string):any[]{
+ const t=[];let i=0;
+ while(i<s.length){
+  const c=s[i];
+  if(c===' '||c==='\t'){i++;continue;}
+  if(c==='"'){let j=i+1,str='';while(j<s.length&&s[j]!=='"'){if(s[j]==='\\'&&j+1<s.length){str+=s[j+1];j+=2;}else{str+=s[j];j++;}}i=j+1;t.push({t:'str',v:str});continue;}
+  if(c==='='){i++;continue;}
+  if(/[A-Za-z_]/.test(c)){let j=i,id='';while(j<s.length&&/[A-Za-z0-9_.]/.test(s[j])){id+=s[j];j++;}i=j;t.push({t:'id',v:id});continue;}
+  if(/[0-9.]/.test(c)){let j=i,num='';while(j<s.length&&/[0-9.eE+-]/.test(s[j])){
+    if((s[j]==='+'||s[j]==='-')&&!/[eE]/.test(num.slice(-1)))break;
+    num+=s[j];j++;}
+   i=j;t.push({t:'num',v:parseFloat(num)});continue;}
+  if('+-*/^&<>='.includes(c)){if(c==='='&&s[i+1]==='='){t.push({t:'op',v:'=='});i+=2;continue;}if(c==='<'&&s[i+1]==='='){t.push({t:'op',v:'<='});i+=2;continue;}if(c==='>'&&s[i+1]==='='){t.push({t:'op',v:'>='});i+=2;continue;}if(c==='<'&&s[i+1]==='>'){t.push({t:'op',v:'<>'});i+=2;continue;}t.push({t:'op',v:c});i++;continue;}
+  if(c===','){t.push({t:'op',v:','});i++;continue;}
+  if(c==='('){t.push({t:'op',v:'('});i++;continue;}
+  if(c===')'){t.push({t:'op',v:')'});i++;continue;}
+  if(c==='%'){t.push({t:'op',v:'%'});i++;continue;}
+  i++;
+ }
+ return t;
+}
+function parseFormula(src:string):any{
+ const t=tokenize(src);
+ let p=0;
+ function peek(){return t[p];}
+ function eat(){return t[p++];}
+ function parseExpr():any{return parseCmp();}
+ function parseCmp():any{
+  let l=parseAdd();
+  while(peek()&&peek().t==='op'&&['=','==','<>','<','<=','>','>='].includes(peek().v as string)){
+   const op=eat().v as string;const r=parseAdd();
+   l={t:'bin',op,vl:l,vr:r};
   }
-  return E_VALUE;
-}
-function toText(v: unknown): string | Err {
-  if (isErr(v)) return v;
-  if (v === null || v === undefined) return '';
-  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
-  if (typeof v === 'number') return String(v);
-  return String(v);
-}
-function cmpText(a: string, b: string): number {
-  const x = a.toLowerCase(), y = b.toLowerCase();
-  if (x < y) return -1;
-  if (x > y) return 1;
-  return 0;
-}
-
-function evalAst(node: Ast, sheet: Sheet, stack: string[]): unknown {
-  switch (node.k) {
-    case 'num': return node.v;
-    case 'str': return node.v;
-    case 'bool': return node.v;
-    case 'ref': return getCell(node.v, sheet, stack);
-    case 'rng': return evalRange(node.a, node.b, sheet, stack);
-    case 'un': {
-      const v = evalAst(node.a, sheet, stack);
-      if (isErr(v)) return v;
-      const n = toNumber(v);
-      if (isErr(n)) return n;
-      return node.op === '-' ? -n : n;
-    }
-    case 'bin': return evalBin(node, sheet, stack);
-    case 'call': return evalCall(node, sheet, stack);
+  return l;
+ }
+ function parseAdd():any{
+  let l=parseMul();
+  while(peek()&&peek().t==='op'&&['+','-','&'].includes(peek().v as string)){
+   const op=eat().v as string;const r=parseMul();
+   l={t:'bin',op,vl:l,vr:r};
   }
-}
-
-function getCell(ref: string, sheet: Sheet, stack: string[]): unknown {
-  if (!sheet.cells.has(ref)) return null;
-  if (sheet.values.has(ref)) return sheet.values.get(ref);
-  if (stack.includes(ref)) return E_CIRC;
-  stack.push(ref);
-  const cell = sheet.cells.get(ref)!;
-  let v: unknown;
-  if (cell.formula.startsWith('=')) {
-    try {
-      const toks = tokenize(cell.formula.slice(1));
-      const ast = new Parser(toks).parseCall();
-      v = evalAst(ast, sheet, stack);
-    } catch {
-      v = E_NAME;
-    }
-  } else {
-    v = literal(cell.formula);
+  return l;
+ }
+ function parseMul():any{
+  let l=parsePow();
+  while(peek()&&peek().t==='op'&&['*','/'].includes(peek().v as string)){
+   const op=eat().v as string;const r=parsePow();
+   l={t:'bin',op,vl:l,vr:r};
   }
-  stack.pop();
-  sheet.values.set(ref, v);
+  return l;
+ }
+ function parsePow():any{
+  const l=parseUnary();
+  if(peek()&&peek().t==='op'&&peek().v==='^'){eat();const r=parsePow();return {t:'bin',op:'^',vl:l,vr:r};}
+  return l;
+ }
+ function parseUnary():any{
+  if(peek()&&peek().t==='op'&&(peek().v==='-'||peek().v==='+')){
+   const op=eat().v as string;const v=parseUnary();
+   return {t:'un',op,v};
+  }
+  return parsePostfix();
+ }
+ function parsePostfix():any{
+  let v=parseAtom();
+  while(peek()&&peek().t==='op'&&peek().v==='%'){eat();v={t:'un',op:'%',v};}
   return v;
-}
-
-function literal(s: string): unknown {
-  if (/^-?[0-9]+(\.[0-9]+)?$/.test(s)) return parseFloat(s);
-  if (/^TRUE$/i.test(s)) return true;
-  if (/^FALSE$/i.test(s)) return false;
-  return s;
-}
-
-function evalRange(a: string, b: string, sheet: Sheet, stack: string[]): unknown {
-  const refs = expandRange(a, b);
-  const out: unknown[] = [];
-  for (const r of refs) out.push(getCell(r, sheet, stack));
-  return out;
-}
-
-function evalBin(node: BinNode, sheet: Sheet, stack: string[]): unknown {
-  const l = evalAst(node.l, sheet, stack);
-  const r = evalAst(node.r, sheet, stack);
-  if (isErr(l)) return l;
-  if (isErr(r)) return r;
-  switch (node.op) {
-    case '+': { const a = toNumber(l), b = toNumber(r); if (isErr(a)) return a; if (isErr(b)) return b; return a + b; }
-    case '-': { const a = toNumber(l), b = toNumber(r); if (isErr(a)) return a; if (isErr(b)) return b; return a - b; }
-    case '*': { const a = toNumber(l), b = toNumber(r); if (isErr(a)) return a; if (isErr(b)) return b; return a * b; }
-    case '/': { const a = toNumber(l), b = toNumber(r); if (isErr(a)) return a; if (isErr(b)) return b; if (b === 0) return E_DIV0; return a / b; }
-    case '^': { const a = toNumber(l), b = toNumber(r); if (isErr(a)) return a; if (isErr(b)) return b; return Math.pow(a, b); }
-    case '&': return toText(l) + toText(r);
-    case '=': return looseEq(l, r);
-    case '<>': return !looseEq(l, r);
-    case '<': case '>': case '<=': case '>=': return cmp(l, r, node.op);
-  }
-}
-
-function looseEq(l: unknown, r: unknown): boolean {
-  if (typeof l === 'number' && typeof r === 'number') return l === r;
-  if (typeof l === 'boolean' || typeof r === 'boolean') {
-    const a = toNumber(l), b = toNumber(r);
-    if (isErr(a) || isErr(b)) return false;
-    return a === b;
-  }
-  if (l === null && r === null) return true;
-  if (l === null || r === null) return false;
-  const a = toText(l), b = toText(r);
-  if (isErr(a) || isErr(b)) return false;
-  return cmpText(a, b) === 0;
-}
-
-function cmp(l: unknown, r: unknown, op: string): unknown {
-  if (typeof l === 'number' && typeof r === 'number') return applyCmp(op, l - r);
-  if (typeof l === 'boolean' || typeof r === 'boolean') {
-    const a = toNumber(l), b = toNumber(r);
-    if (isErr(a) || isErr(b)) return a ?? b;
-    return applyCmp(op, a - b);
-  }
-  if (l === null && r === null) return op === '<' || op === '<=';
-  if (l === null) return op === '<' || op === '<=';
-  if (r === null) return op === '>' || op === '>=';
-  const a = toText(l), b = toText(r);
-  if (isErr(a) || isErr(b)) return a ?? b;
-  return applyCmp(op, cmpText(a, b));
-}
-function applyCmp(op: string, d: number): boolean {
-  switch (op) {
-    case '<': return d < 0;
-    case '>': return d > 0;
-    case '<=': return d <= 0;
-    case '>=': return d >= 0;
-  }
-  return false;
-}
-
-function evalCall(node: CallNode, sheet: Sheet, stack: string[]): unknown {
-  const name = node.name;
-  const args = node.args.map(a => evalAst(a, sheet, stack));
-  if (args.some(isErr)) return args.find(isErr)!;
-  switch (name) {
-    case 'IF': {
-      const c = args[0];
-      if (typeof c === 'boolean') return c ? args[1] : args[2];
-      const n = toNumber(c);
-      if (isErr(n)) return n;
-      return n !== 0 ? args[1] : args[2];
+ }
+ function parseAtom():any{
+  const tk=peek();
+  if(!tk)throw new Error('eof');
+  if(tk.t==='num'){eat();return {t:'num',v:tk.v};}
+  if(tk.t==='str'){eat();return {t:'str',v:tk.v};}
+  if(tk.t==='op'&&tk.v==='('){eat();const e=parseExpr();if(!peek()||peek().v!==')')throw new Error('paren');eat();return e;}
+  if(tk.t==='id'){
+   eat();
+   if(peek()&&peek().t==='op'&&peek().v==='('){
+    eat();const args:any[]=[];
+    if(peek()&&!(peek().t==='op'&&peek().v===')')){
+     args.push(parseExpr());
+     while(peek()&&peek().t==='op'&&peek().v===','){eat();args.push(parseExpr());}
     }
-    case 'SUM': return sumArgs(args);
-    case 'AVERAGE': {
-      const nums = numericArgs(args);
-      if (nums.length === 0) return E_DIV0;
-      return nums.reduce((a, b) => a + b, 0) / nums.length;
-    }
-    case 'MIN': {
-      const nums = numericArgs(args);
-      if (nums.length === 0) return 0;
-      return Math.min(...nums);
-    }
-    case 'MAX': {
-      const nums = numericArgs(args);
-      if (nums.length === 0) return 0;
-      return Math.max(...nums);
-    }
-    case 'COUNT': return numericArgs(args).length;
-    case 'CONCAT': return args.map(toText).join('');
-    case 'LEFT': {
-      const s = toText(args[0]);
-      const n = toNumber(args[1] ?? 1);
-      if (isErr(s) || isErr(n)) return s ?? n;
-      return s.slice(0, Math.max(0, Math.trunc(n)));
-    }
-    case 'RIGHT': {
-      const s = toText(args[0]);
-      const n = toNumber(args[1] ?? 1);
-      if (isErr(s) || isErr(n)) return s ?? n;
-      return s.slice(Math.max(0, s.length - Math.trunc(n)));
-    }
-    case 'LEN': return toText(args[0]).length;
-    case 'DATE': {
-      const y = toNumber(args[0]), m = toNumber(args[1]), d = toNumber(args[2]);
-      if (isErr(y) || isErr(m) || isErr(d)) return y ?? m ?? d;
-      return dateSerial(y, m, d);
-    }
-    case 'YEAR': return yearOf(args[0]);
-    case 'MONTH': return monthOf(args[0]);
-    case 'DAY': return dayOf(args[0]);
-    case 'VLOOKUP': return vlookup(args, sheet, stack);
-    case 'INDEX': return indexFn(args, sheet, stack);
-    case 'MATCH': return matchFn(args, sheet, stack);
-    case '%': {
-      const n = toNumber(args[0]);
-      if (isErr(n)) return n;
-      return n / 100;
-    }
-    default: return E_NAME;
+    if(!peek()||peek().v!==')')throw new Error('paren');
+    eat();
+    return {t:'call',name:tk.v.toUpperCase(),args};
+   }
+   return {t:'id',v:tk.v};
   }
+  throw new Error('syntax');
+ }
+ const ast=parseExpr();
+ if(p<t.length)throw new Error('syntax');
+ return ast;
 }
-
-function numericArgs(args: unknown[]): number[] {
-  const out: number[] = [];
-  for (const a of args) {
-    if (Array.isArray(a)) {
-      for (const v of a) { const n = toNumber(v); if (!isErr(n)) out.push(n); }
-    } else {
-      const n = toNumber(a);
-      if (!isErr(n)) out.push(n);
+class Sheet{
+ cells:Map<string,V>=new Map();
+ formulas:Map<string,any>=new Map();
+ order:string[]=[];
+ constructor(lines:string[]){
+  for(const line of lines){
+   const tab=line.indexOf('\t');
+   if(tab<0)continue;
+   const ref=line.slice(0,tab).trim();
+   const val=line.slice(tab+1);
+   if(!ref)continue;
+   this.order.push(ref);
+   if(val.startsWith('=')){
+    try{this.formulas.set(ref,parseFormula(val.slice(1)));}catch{this.formulas.set(ref,{t:'err',code:'#NAME?'});}
+    this.cells.set(ref,null);
+   } else {
+    this.cells.set(ref,parseLiteral(val));
+   }
+  }
+ }
+}
+function parseLiteral(s:string):V{
+ if(s==='')return null;
+ if(/^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/.test(s)){const n=parseFloat(s);return isFinite(n)?n:0;}
+ if(s==='TRUE')return true;
+ if(s==='FALSE')return false;
+ return s;
+}
+function getCell(sh:Sheet,ref:string):V{
+ if(sh.cells.has(ref))return sh.cells.get(ref)!;
+ return null;
+}
+function evalNode(n:any,sh:Sheet,dr:number,dc:number,stack:Set<string>):V{
+ if(n.t==='num')return n.v as number;
+ if(n.t==='str')return n.v as string;
+ if(n.t==='id'){
+  const raw=n.v as string;
+  if(raw.toUpperCase()==='TRUE')return true;
+  if(raw.toUpperCase()==='FALSE')return false;
+  if(raw.toUpperCase()==='NULL')return null;
+  const shifted=shiftRef(raw,dr,dc);
+  if(sh.cells.has(shifted)||sh.formulas.has(shifted)){
+   return evalCell(sh,shifted,stack);
+  }
+  return E('#REF!');
+ }
+ if(n.t==='un'){
+  if(n.op==='%'){const v=evalNode(n.v,sh,dr,dc,stack);const x=num(v);if(x===null)return E('#VALUE!');return x/100;}
+  const v=evalNode(n.v,sh,dr,dc,stack);
+  if(n.op==='-'){const x=num(v);if(x===null)return E('#VALUE!');return -x;}
+  return v;
+ }
+ if(n.t==='bin'){
+  if(n.op==='&'){
+   const l=evalNode(n.vl,sh,dr,dc,stack),r=evalNode(n.vr,sh,dr,dc,stack);
+   if(errV(l))return l;if(errV(r))return r;
+   return toText(l)+toText(r);
+  }
+  const l=evalNode(n.vl,sh,dr,dc,stack),r=evalNode(n.vr,sh,dr,dc,stack);
+  if(errV(l))return l;if(errV(r))return r;
+  const a=num(l),b=num(r);
+  if(a===null||b===null)return E('#VALUE!');
+  switch(n.op){
+   case '+':return a+b;
+   case '-':return a-b;
+   case '*':return a*b;
+   case '/':if(b===0)return E('#DIV/0!');return a/b;
+   case '^':return Math.pow(a,b);
+   case '=':case '==':return cmp(l,r)===0;
+   case '<>':return cmp(l,r)!==0;
+   case '<':return cmp(l,r)<0;
+   case '<=':return cmp(l,r)<=0;
+   case '>':return cmp(l,r)>0;
+   case '>=':return cmp(l,r)>=0;
+  }
+ }
+ if(n.t==='call')return evalCall(n,sh,dr,dc,stack);
+ if(n.t==='err')return E(n.code);
+ return E('#VALUE!');
+}
+function toText(v:V):string{
+ if(errV(v))return '';
+ if(typeof v==='boolean')return v?'TRUE':'FALSE';
+ if(v===null)return '';
+ if(typeof v==='number')return fmtNum(v);
+ return String(v);
+}
+function evalCell(sh:Sheet,ref:string,stack:Set<string>):V{
+ if(stack.has(ref))return E('#CIRC!');
+ if(sh.cells.has(ref)&&!sh.formulas.has(ref))return sh.cells.get(ref)!;
+ const f=sh.formulas.get(ref);
+ if(!f)return sh.cells.get(ref)??null;
+ if(sh.cells.get(ref)&&!isE(sh.cells.get(ref)))return sh.cells.get(ref)!;
+ stack.add(ref);
+ const p=refParts(ref);
+ const v=f.t==='err'?E(f.code):evalNode(f,sh,p.r-1,p.c-1,stack);
+ stack.delete(ref);
+ if(!isE(v))sh.cells.set(ref,v);
+ return v;
+}
+function rangeVals(sh:Sheet,rg:{a:string;b:string},dr:number,dc:number,stack:Set<string>):V[]{
+ return expandRange(rg).map(r=>{
+  const shifted=shiftRef(r,dr,dc);
+  return evalCell(sh,shifted,stack);
+ });
+}
+function evalCall(n:any,sh:Sheet,dr:number,dc:number,stack:Set<string>):V{
+ const name=n.name;
+ const ev=(i:number)=>n.args[i]?evalNode(n.args[i],sh,dr,dc,stack):null;
+ const evRange=(i:number):V[]=>{
+  const a=n.args[i];
+  if(!a)return[];
+  if(a.t==='bin'&&a.op===':'){}
+  return evalNode(a,sh,dr,dc,stack);
+ };
+ switch(name){
+  case 'IF':{
+   const c=ev(0);if(errV(c))return c;
+   const cn=num(c);
+   if(cn===null)return E('#VALUE!');
+   if(cn!==0)return ev(1);
+   return ev(2);
+  }
+  case 'SUM':{
+   let s=0;for(let i=0;i<n.args.length;i++){
+    const a=n.args[i];const vals=argVals(a,sh,dr,dc,stack);
+    for(const v of vals){if(errV(v))return v;const x=num(v);if(x!==null)s+=x;}
+   }
+   return s;
+  }
+  case 'AVERAGE':{
+   let s=0,cnt=0;for(let i=0;i<n.args.length;i++){
+    const vals=argVals(n.args[i],sh,dr,dc,stack);
+    for(const v of vals){if(errV(v))return v;const x=num(v);if(x!==null){s+=x;cnt++;}}
+   }
+   if(cnt===0)return E('#DIV/0!');
+   return s/cnt;
+  }
+  case 'MIN':{
+   let m:number|null=null;for(let i=0;i<n.args.length;i++){
+    const vals=argVals(n.args[i],sh,dr,dc,stack);
+    for(const v of vals){if(errV(v))return v;const x=num(v);if(x!==null&&(m===null||x<m))m=x;}
+   }
+   return m===null?0:m;
+  }
+  case 'MAX':{
+   let m:number|null=null;for(let i=0;i<n.args.length;i++){
+    const vals=argVals(n.args[i],sh,dr,dc,stack);
+    for(const v of vals){if(errV(v))return v;const x=num(v);if(x!==null&&(m===null||x>m))m=x;}
+   }
+   return m===null?0:m;
+  }
+  case 'COUNT':{
+   let c=0;for(let i=0;i<n.args.length;i++){
+    const vals=argVals(n.args[i],sh,dr,dc,stack);
+    for(const v of vals){if(errV(v))return v;if(num(v)!==null)c++;}
+   }
+   return c;
+  }
+  case 'CONCAT':{
+   let s='';for(let i=0;i<n.args.length;i++){const v=ev(i);if(errV(v))return v;s+=toText(v);}
+   return s;
+  }
+  case 'LEFT':{
+   const v=ev(0);if(errV(v))return v;const s=toText(v);
+   const n=num(ev(1));const cnt=n===null?1:Math.floor(n);
+   return s.slice(0,Math.max(0,cnt));
+  }
+  case 'RIGHT':{
+   const v=ev(0);if(errV(v))return v;const s=toText(v);
+   const n=num(ev(1));const cnt=n===null?1:Math.floor(n);
+   return s.slice(Math.max(0,s.length-cnt));
+  }
+  case 'LEN':{
+   const v=ev(0);if(errV(v))return v;return toText(v).length;
+  }
+  case 'VLOOKUP':{
+   const needle=ev(0);if(errV(needle))return needle;
+   const col=num(ev(2));if(col===null||col<1)return E('#VALUE!');
+   const range=rangeArg(n.args[1],sh,dr,dc,stack);
+   if(!range)return E('#REF!');
+   const rows=Math.floor(range.b.r-range.a.r)+1;
+   for(let i=0;i<rows;i++){
+    const a=shiftRef(range.a,0,(i)*0);
+    const r=range.a.r+i;
+    const cellA=colName(range.a.c)+r;
+    const cellB=colName(range.a.c+ (col-1))+r;
+    if(!sh.cells.has(cellA)&&!sh.formulas.has(cellA))continue;
+    const cv=evalCell(sh,cellA,stack);
+    if(errV(cv))return cv;
+    if(cmp(cv,needle)===0){
+     const target=colName(range.a.c+col-1)+r;
+     return evalCell(sh,target,stack);
     }
+   }
+   return E('#N/A');
   }
-  return out;
-}
-function sumArgs(args: unknown[]): number | Err {
-  let s = 0;
-  for (const a of args) {
-    if (Array.isArray(a)) {
-      for (const v of a) { const n = toNumber(v); if (isErr(n)) return n; s += n; }
-    } else {
-      const n = toNumber(a);
-      if (isErr(n)) return n;
-      s += n;
-    }
+  case 'INDEX':{
+   const range=rangeArg(n.args[0],sh,dr,dc,stack);
+   if(!range)return E('#REF!');
+   const ri=num(ev(1)),ci=num(ev(2));
+   if(ri===null||ci===null)return E('#VALUE!');
+   const r=range.a.r+Math.floor(ri)-1,c=range.a.c+Math.floor(ci)-1;
+   if(r>range.b.r||c>range.b.c)return E('#REF!');
+   return evalCell(sh,colName(c)+r,stack);
   }
-  return s;
-}
-
-function dateSerial(y: number, m: number, d: number): number {
-  const yy = Math.trunc(y), mm = Math.trunc(m), dd = Math.trunc(d);
-  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return E_NUM;
-  const ut = Date.UTC(yy, mm - 1, dd);
-  return Math.round(ut / 86400000) + 25569;
-}
-function serialToDate(s: number): { y: number; m: number; d: number } {
-  const ut = Math.round((s - 25569) * 86400000);
-  const dt = new Date(ut);
-  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
-}
-function yearOf(v: unknown): number | Err {
-  const n = toNumber(v);
-  if (isErr(n)) return n;
-  if (n < 1 || n > 2958465) return E_NUM;
-  return serialToDate(n).y;
-}
-function monthOf(v: unknown): number | Err {
-  const n = toNumber(v);
-  if (isErr(n)) return n;
-  if (n < 1 || n > 2958465) return E_NUM;
-  return serialToDate(n).m;
-}
-function dayOf(v: unknown): number | Err {
-  const n = toNumber(v);
-  if (isErr(n)) return n;
-  if (n < 1 || n > 2958465) return E_NUM;
-  return serialToDate(n).d;
-}
-
-function vlookup(args: unknown[], sheet: Sheet, stack: string[]): unknown {
-  const needle = args[0];
-  const table = args[1] as unknown[];
-  const idx = Math.trunc(toNumber(args[2] ?? 1));
-  if (isErr(idx)) return idx;
-  if (!Array.isArray(table)) return E_VALUE;
-  const col = Math.max(1, idx);
-  const rows = table.length / 2;
-  for (let r = 0; r < rows; r++) {
-    const key = table[r * 2];
-    if (looseEq(needle, key)) return table[r * 2 + (col - 1)] ?? null;
+  case 'MATCH':{
+   const needle=ev(0);if(errV(needle))return needle;
+   const range=rangeArg(n.args[1],sh,dr,dc,stack);
+   if(!range)return E('#REF!');
+   const rows=Math.floor(range.b.r-range.a.r)+1;
+   for(let i=0;i<rows;i++){
+    const cellA=colName(range.a.c)+(range.a.r+i);
+    if(!sh.cells.has(cellA)&&!sh.formulas.has(cellA))continue;
+    const cv=evalCell(sh,cellA,stack);
+    if(errV(cv))return cv;
+    if(cmp(cv,needle)===0)return i+1;
+   }
+   return E('#N/A');
   }
-  return E_NA;
-}
-function indexFn(args: unknown[], sheet: Sheet, stack: string[]): unknown {
-  const arr = args[0] as unknown[];
-  if (!Array.isArray(arr)) return E_VALUE;
-  const r = Math.trunc(toNumber(args[1] ?? 1));
-  const c = Math.trunc(toNumber(args[2] ?? 1));
-  if (isErr(r) || isErr(c)) return r ?? c;
-  const rows = arr.length / 2;
-  const ri = Math.max(1, Math.min(rows, r));
-  const ci = Math.max(1, Math.min(2, c));
-  return arr[(ri - 1) * 2 + (ci - 1)] ?? null;
-}
-function matchFn(args: unknown[], sheet: Sheet, stack: string[]): unknown {
-  const needle = args[0];
-  const arr = args[1] as unknown[];
-  if (!Array.isArray(arr)) return E_VALUE;
-  const start = Math.trunc(toNumber(args[2] ?? 1));
-  if (isErr(start)) return start;
-  for (let i = Math.max(0, start - 1); i < arr.length; i++) {
-    if (looseEq(needle, arr[i])) return i + 1;
+  case 'DATE':{
+   const y=num(ev(0)),m=num(ev(1)),d=num(ev(2));
+   if(y===null||m===null||d===null)return E('#VALUE!');
+   return dateSerial(Math.floor(y),Math.floor(m),Math.floor(d));
   }
-  return E_NA;
-}
-
-// ---------- main ----------
-function solveInstance(id: string): void {
-  const wbPath = join(I, id, 'workbook.txt');
-  let text = '';
-  try { text = readFileSync(wbPath, 'utf8'); } catch { return; }
-  const cells = parseWorkbook(text);
-  const sheet: Sheet = { cells: new Map(), values: new Map(), order: [] };
-  for (const c of cells) sheet.cells.set(c.ref, c);
-  const out: string[] = [];
-  for (const c of cells) {
-    if (!c.formula.startsWith('=')) continue;
-    const stack: string[] = [];
-    const v = getCell(c.ref, sheet, stack);
-    out.push(c.ref + '\t' + formatValue(v));
+  case 'YEAR':{
+   const v=ev(0);const n=num(v);if(n===null)return E('#VALUE!');
+   return yearFromSerial(n);
   }
-  const dir = join(O, id);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'values.txt'), out.join('\n') + (out.length ? '\n' : ''), 'utf8');
-}
-
-function formatValue(v: unknown): string {
-  if (isErr(v)) return v.__err;
-  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
-  if (typeof v === 'number') {
-    if (!isFinite(v)) return '#NUM!';
-    if (Number.isInteger(v) && Math.abs(v) < 1e15) return String(v);
-    return String(v);
+  case 'MONTH':{
+   const v=ev(0);const n=num(v);if(n===null)return E('#VALUE!');
+   return monthFromSerial(n);
   }
-  if (v === null || v === undefined) return '';
-  return JSON.stringify(String(v));
+  case 'DAY':{
+   const v=ev(0);const n=num(v);if(n===null)return E('#VALUE!');
+   return dayFromSerial(n);
+  }
+ }
+ return E('#NAME?');
 }
-
-const ids = (() => {
-  try { return readdirSync(I).filter(d => /^[A-Za-z0-9_-]+$/.test(d)).sort(); }
-  catch { return []; }
-})();
-for (const id of ids) solveInstance(id);
+function argVals(a:any,sh:Sheet,dr:number,dc:number,stack:Set<string>):V[]{
+ if(!a)return[];
+ if(a.t==='bin')return[];
+ const raw=evalNode(a,sh,dr,dc,stack);
+ if(Array.isArray(raw))return raw;
+ if(raw&&typeof raw==='object'&&'range' in raw)return raw.vals as V[];
+ return [raw];
+}
+function rangeArg(a:any,sh:Sheet,dr:number,dc:number,stack:Set<string>):{a:string;b:string}|null{
+ if(!a)return null;
+ if(a.t==='id'&&isRange(a.v))return parseRange(a.v);
+ return null;
+}
+function dateSerial(y:number,m:number,d:number):number{
+ if(m<1||m>12||d<1||d>31)return E('#NUM!');
+ const t=Date.UTC(y,Math.max(0,m-1),Math.min(d,daysInMonth(y,m)));
+ return Math.floor(t/86400000)+25569;
+}
+function daysInMonth(y:number,m:number):number{
+ return new Date(Date.UTC(y,m,0)).getUTCDate();
+}
+function serialToDate(n:number):{y:number;m:number;d:number}{
+ const t=Math.round((n-25569)*86400000);
+ const dt=new Date(t);
+ return {y:dt.getUTCFullYear(),m:dt.getUTCMonth()+1,d:dt.getUTCDate()};
+}
+function yearFromSerial(n:number){return serialToDate(n).y;}
+function monthFromSerial(n:number){return serialToDate(n).m;}
+function dayFromSerial(n:number){return serialToDate(n).d;}
+function solve(sh:Sheet){
+ const out:string[]=[];
+ const stack=new Set<string>();
+ for(const ref of sh.order){
+  if(sh.formulas.has(ref)){
+   const v=evalCell(sh,ref,stack);
+   out.push(ref+'\t'+fmt(v));
+  }
+ }
+ return out;
+}
+function main(){
+ const ids=readdirSync(I).filter(d=>(d.startsWith('i')&&/^[0-9]+$/.test(d.slice(1)))||/^i\d+$/.test(d)).sort();
+ for(const id of ids){
+  try{
+   const wb=join(I,id,'workbook.txt');
+   const lines=readFileSync(wb,'utf8').split('\n');
+   const sh=new Sheet(lines);
+   const out=solve(sh);
+   mkdirSync(join(O,id),{recursive:true});
+   writeFileSync(join(O,id,'values.txt'),out.join('\n')+(out.length?'\n':''),'utf8');
+  }catch(e){}
+ }
+}
+main();
