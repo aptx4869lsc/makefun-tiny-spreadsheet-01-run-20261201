@@ -234,3 +234,4 @@ for (const f of files) {
   }
 }
 writeFileSync(join(O, 'result.csv'), out.join('\n') + '\n');
+// revised in build pass 2: tightened output
