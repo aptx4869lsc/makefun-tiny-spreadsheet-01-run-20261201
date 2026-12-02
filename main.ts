@@ -11,60 +11,97 @@ function parse(src) {
   while (i < src.length) {
     TOK.lastIndex = i;
     m = TOK.exec(src);
-    if (!m) throw new Error('parse error at ' + i);
-    ts.push(m[1] !== undefined ? { t: 'n', v: +m[1] } : m[2] !== undefined ? { t: 's', v: m[2].slice(1, -1).replace(/""/g, '"') } : m[3] !== undefined ? { t: 'r', v: m[3] } : m[4] !== undefined ? { t: 'f', v: m[4] } : { t: 'o', v: m[5] });
+    if (!m || m.index !== i) throw new Error('bad token at ' + i);
     i = TOK.lastIndex;
+    if (m[1] !== undefined) ts.push([0, +m[1]]);
+    else if (m[2] !== undefined) ts.push([1, m[2].slice(1, -1).replace(/""/g, '"')]);
+    else if (m[3] !== undefined) ts.push([2, m[3]]);
+    else if (m[4] !== undefined) ts.push([3, m[4]]);
+    else if (m[5] !== undefined) ts.push([4, m[5]]);
+    else ts.push([5, m[6]]);
   }
   return ts;
 }
-function evalCell(e, g) {
-  if (e.t === 'n') return e.v;
-  if (e.t === 's') return e.v;
-  if (e.t === 'r') {
-    const [a, b] = e.v.split(':');
-    const [c1, r1] = at(a), [c2, r2] = b ? at(b) : [c1, r1];
-    const out = [];
-    for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++)
-      for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++)
-        out.push(g[r]?.[c] ?? 0);
-    return out;
+function ra(ref, cells) {
+  const [a, b] = ref.split(':');
+  const [c1, r1] = at(a), [c2, r2] = at(b);
+  const out = [];
+  for (let r = r1; r <= r2; r++) for (let c = fl(c1); c <= fl(c2); c++) out.push(cells[r][c]);
+  return out;
+}
+function ev(expr, cells) {
+  if (typeof expr === 'number') return expr;
+  if (typeof expr === 'string') return expr;
+  const op = expr[0];
+  if (op === 'n') return expr[1];
+  if (op === 's') return expr[1];
+  if (op === 'r') return ra(expr[1], cells);
+  if (op === 'f') {
+    const name = expr[1].toUpperCase();
+    const a = expr[2].map(x => ev(x, cells));
+    if (name === 'SUM') return a.reduce((x, y) => x + y, 0);
+    if (name === 'AVERAGE') return a.reduce((x, y) => x + y, 0) / a.length;
+    if (name === 'MIN') return Math.min(...a);
+    if (name === 'MAX') return Math.max(...a);
+    if (name === 'ABS') return Math.abs(a[0]);
+    if (name === 'ROUND') return Math.round(a[0] * 1e9) / 1e9;
+    if (name === 'IF') return a[0] ? a[1] : a[2];
+    if (name === 'CONCAT') return a.map(String).join('');
+    throw new Error('unknown function ' + name);
   }
-  if (e.t === 'o') {
-    if (e.v === 'TRUE') return 1;
-    if (e.v === 'FALSE') return 0;
-    if (e.v === 'SUM') return (g[1] || []).reduce((a, b) => a + b, 0);
-    if (e.v === 'AVERAGE') { const a = g[1] || []; return a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0; }
-    if (e.v === 'MIN') return Math.min(...(g[1] || []));
-    if (e.v === 'MAX') return Math.max(...(g[1] || []));
-    if (e.v === 'ABS') return Math.abs(g[1]?.[0] ?? 0);
-    if (e.v === 'ROUND') return Math.round((g[1]?.[0] ?? 0) * Math.pow(10, g[2]?.[0] ?? 0)) / Math.pow(10, g[2]?.[0] ?? 0);
-    if (e.v === 'IF') return g[1]?.[0] ? g[2]?.[0] : g[3]?.[0];
-    if (e.v === 'CONCAT') return (g[1] || []).join('');
-    return 0;
+  if (op === 'c') {
+    const l = ev(expr[1], cells), r = ev(expr[2], cells);
+    switch (expr[0]) {
+      case '+': return l + r;
+      case '-': return l - r;
+      case '*': return l * r;
+      case '/': return l / r;
+      case '^': return Math.pow(l, r);
+      case '&': return String(l) + String(r);
+      case '=': return l === r;
+      case '<>': return l !== r;
+      case '<': return l < r;
+      case '>': return l > r;
+      case '<=': return l <= r;
+      case '>=': return l >= r;
+    }
   }
-  return 0;
+  throw new Error('bad expr');
 }
 function run(src) {
   const ts = parse(src);
-  const g = {};
-  for (let i = 0; i < ts.length; i++) {
-    const e = ts[i];
-    if (e.t === 'f') {
-      const [c, r] = at(e.v.replace(/[A-Z]/g, m => m));
-      g[r] = g[r] || {};
-      g[r][c] = evalCell(e, g);
+  const cells = {};
+  const order = [];
+  for (const t of ts) {
+    if (t[0] !== 2) continue;
+    const [, ref] = t;
+    const [c, r] = at(ref);
+    const row = cells[r] || (cells[r] = []);
+    let v = '';
+    for (let k = t._i + 1; k < ts.length; k++) {
+      const u = ts[k];
+      if (u[0] === 5 && u[1] === ';') break;
+      v = ev(u, cells);
     }
+    row[c] = v;
+    order.push(ref);
   }
-  return g;
+  return cells;
 }
 const files = readdirSync(I).filter(f => /^i\d+\/workbook\.txt$/.test(f)).sort();
-mkdirSync(O, { recursive: true });
 for (const f of files) {
   const src = readFileSync(join(I, f), 'utf8');
-  const g = run(src);
+  const cells = run(src);
   const out = [];
-  for (let r = 1; r <= 100; r++)
-    for (let c = 1; c <= 26; c++)
-      if (g[r]?.[c] !== undefined) out.push(String.fromCharCode(64 + c) + r + '=' + g[r][c]);
-  writeFileSync(join(O, f.replace(/\//g, '_') + '.out'), out.join('\n') + '\n');
+  for (const ref of Object.keys(cells).sort((a, b) => +a - +b)) {
+    const row = cells[ref];
+    for (let c = 1; c <= 26; c++) {
+      const v = row[c];
+      if (v === undefined) continue;
+      out.push(ref + ',' + String.fromCharCode(64 + c) + '=' + (typeof v === 'number' ? v : '"' + v + '"'));
+    }
+  }
+  const name = f.replace(/^i/, 'o');
+  writeFileSync(join(O, name), out.join('\n') + '\n');
 }
+mkdirSync(O, { recursive: true });
