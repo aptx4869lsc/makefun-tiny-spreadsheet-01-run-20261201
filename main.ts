@@ -12,163 +12,80 @@ function parse(src) {
   while (i < src.length) {
     TOK.lastIndex = i;
     m = TOK.exec(src);
-    if (!m) throw Error('bad ' + src.slice(i));
+    if (!m) throw new Error('bad token at ' + i);
     i = TOK.lastIndex;
-    if (m[1]) ts.push({ t: 'n', v: +m[1] });
-    else if (m[2]) ts.push({ t: 's', v: m[2].slice(1, -1).replace(/""/g, '"') });
-    else if (m[3]) ts.push({ t: 'r', v: m[3] });
-    else if (m[4]) ts.push({ t: 'f', v: m[4] });
-    else ts.push({ t: m[5] });
+    if (m[1] !== undefined) ts.push({ t: 'n', v: +m[1] });
+    else if (m[2] !== undefined) ts.push({ t: 's', v: m[2].slice(1, -1).replace(/""/g, '"') });
+    else if (m[3] !== undefined) {
+      const c = m[3];
+      const a = c.indexOf(':');
+      if (a < 0) { const p = at(c.replace(/\$/g, '')); ts.push({ t: 'c', r: p[0], c: p[1] }); }
+      else { const A = at(c.slice(0, a).replace(/\$/g, '')), B = at(c.slice(a + 1).replace(/\$/g, '')); ts.push({ t: 'r', a, b: B }); }
+    } else if (m[4] !== undefined) ts.push({ t: 'f', v: m[4] });
+    else if (m[5] !== undefined) ts.push({ t: 'o', v: m[5] });
   }
   return ts;
 }
-function colOf(ref) {
-  const m = /^\$?([A-Z]+)\$?(\d+)$/.exec(ref);
-  if (!m) throw Error('bad ref ' + ref);
-  const col = m[1].length > 1
-    ? m[1].split('').reduce((a, c) => a * 26 + c.charCodeAt(0) - 64, 0)
-    : m[1].charCodeAt(0) - 64;
-  return [col, +m[2]];
+function evalTs(ts, get) {
+  let p = 0;
+  const n = () => { const x = ts[p]; if (!x || x.t !== 'n') throw new Error('number expected'); p++; return x.v; };
+  const s = () => { const x = ts[p]; if (!x || x.t !== 's') throw new Error('string expected'); p++; return x.v; };
+  const c = () => { const x = ts[p]; if (!x || x.t !== 'c') throw new Error('cell expected'); p++; return get(x.r, x.c); };
+  const u = () => { const x = ts[p]; if (!x || x.t !== 'r') throw new Error('range expected'); p++; return { a: x.a, b: x.b }; };
+  const prim = () => { const x = ts[p]; if (!x) throw new Error('eof'); if (x.t === 'n') return n(); if (x.t === 's') return s(); if (x.t === 'c') return c(); if (x.t === 'r') { const z = u(); const o = []; for (let r = z.a.r; r <= z.b.r; r++) for (let cc = z.a.c; cc <= z.b.c; cc++) o.push(get(r, cc)); return o; } throw new Error('bad'); };
+  const fact = () => { const x = ts[p]; if (x && x.t === 'f' && x.v === 'SUM') { p++; const z = u(); let t = 0; for (let r = z.a.r; r <= z.b.r; r++) for (let cc = z.a.c; cc <= z.b.c; cc++) t += +get(r, cc); return t; } if (x && x.t === 'f' && x.v === 'AVERAGE') { p++; const z = u(); let t = 0, k = 0; for (let r = z.a.r; r <= z.b.r; r++) for (let cc = z.a.c; cc <= z.b.c; cc++) { t += +get(r, cc); k++; } return k ? t / k : 0; } if (x && x.t === 'f' && x.v === 'MIN') { p++; const z = u(); let t = Infinity; for (let r = z.a.r; r <= z.b.r; r++) for (let cc = z.a.c; cc <= z.b.c; cc++) t = Math.min(t, +get(r, cc)); return t; } if (x && x.t === 'f' && x.v === 'MAX') { p++; const z = u(); let t = -Infinity; for (let r = z.a.r; r <= z.b.r; r++) for (let cc = z.a.c; cc <= z.b.c; cc++) t = Math.max(t, +get(r, cc)); return t; } if (x && x.t === 'f' && x.v === 'ABS') { p++; return Math.abs(n()); } if (x && x.t === 'f' && x.v === 'INT') { p++; return Math.floor(n()); } if (x && x.t === 'f' && x.v === 'SQRT') { p++; return Math.sqrt(n()); } if (x && x.t === 'f' && x.v === 'POWER') { p++; const b = n(), e = n(); return Math.pow(b, e); } if (x && x.t === 'f' && x.v === 'IF') { p++; const c0 = n(); const a = ts[p]; if (a && a.t === 'o' && a.v === ',') { p++; return c0 ? evalTs(ts.slice(p), get) : 0; } const th = fact(); if (c0) return th; p++; return n(); } if (x && x.t === 'f' && x.v === 'AND') { p++; let r = 1; while (p < ts.length && ts[p].t === 'o' && ts[p].v === ',') { p++; r = r && n(); } return r ? 1 : 0; } if (x && x.t === 'f' && x.v === 'OR') { p++; let r = 0; while (p < ts.length && ts[p].t === 'o' && ts[p].v === ',') { p++; r = r || n(); } return r ? 1 : 0; } return prim(); };
+  let l = fact();
+  while (p < ts.length) { const x = ts[p]; if (x.t === 'o' && (x.v === '*' || x.v === '/' || x.v === '%')) { p++; const r = fact(); if (x.v === '*') l *= r; else if (x.v === '/') l /= r; else l %= r; } else break; }
+  while (p < ts.length) { const x = ts[p]; if (x.t === 'o' && (x.v === '+' || x.v === '-')) { p++; const r = fact(); l = x.v === '+' ? l + r : l - r; } else break; }
+  while (p < ts.length) { const x = ts[p]; if (x.t === 'o' && (x.v === '&' || x.v === '<' || x.v === '>' || x.v === '=' || x.v === '<>' || x.v === '<=' || x.v === '>=')) { p++; const r = fact(); if (x.v === '&') l = '' + l + r; else l = cmp(l, r, x.v); } else break; }
+  if (p < ts.length) { const x = ts[p]; if (x.t === 'o' && x.v === '^') { p++; const r = fact(); l = Math.pow(l, r); } }
+  return l;
+  function cmp(a, b, op) { const x = +a, y = +b; if (op === '<') return x < y ? 1 : 0; if (op === '>') return x > y ? 1 : 0; if (op === '=') return x === y ? 1 : 0; if (op === '<>') return x !== y ? 1 : 0; if (op === '<=') return x <= y ? 1 : 0; return x >= y ? 1 : 0; }
 }
-function cell(ref, sh) {
-  const [c, r] = colOf(ref);
-  return sh[r]?.[c] ?? 0;
-}
-function rng(ref, sh) {
-  const p = ref.split(':');
-  const a = colOf(p[0]);
-  const b = p[1] ? colOf(p[1]) : a;
-  const out = [];
-  for (let r = a[1]; r <= b[1]; r++)
-    for (let c = a[0]; c <= b[0]; c++)
-      out.push(sh[r]?.[c] ?? 0);
-  return out;
-}
-function ev(toks, sh) {
-  const st = [];
-  const ap = v => st.push(v);
-  let i = 0;
-  while (i < toks.length) {
-    const tk = toks[i];
-    if (tk.t === 'n') { ap(tk.v); i++; continue; }
-    if (tk.t === 's') { ap(tk.v); i++; continue; }
-    if (tk.t === 'r') { ap(rng(tk.v, sh)); i++; continue; }
-    if (tk.t === 'f') { ap(cell(tk.v, sh)); i++; continue; }
-    if (tk.t === '(') {
-      i++;
-      const args = [];
-      while (i < toks.length && toks[i].t !== ')') {
-        if (toks[i].t === ',') { i++; continue; }
-        args.push(ev([toks[i]], sh)[0]);
-        i++;
-      }
-      i++;
-      ap(args);
-      continue;
-    }
-    if (tk.t === ',') { i++; continue; }
-    if (tk.t === ')') { i++; continue; }
-    if (tk.t === 'u') {
-      i++;
-      const v = ev(toks.slice(i), sh)[0];
-      ap(-v);
-      continue;
-    }
-    if (tk.t === '^') {
-      i++;
-      const r = ev(toks.slice(i), sh)[0];
-      ap(Math.pow(st.pop(), r));
-      continue;
-    }
-    if (tk.t === '*' || tk.t === '/' || tk.t === '+' || tk.t === '-') {
-      const op = tk.t;
-      i++;
-      const r = ev(toks.slice(i), sh)[0];
-      const l = st.pop();
-      if (op === '+') ap(l + r);
-      else if (op === '-') ap(l - r);
-      else if (op === '*') ap(l * r);
-      else ap(l / r);
-      continue;
-    }
-    if (tk.t === '=' || tk.t === '<' || tk.t === '>' || tk.t === '&') {
-      const op = tk.t;
-      i++;
-      const r = ev(toks.slice(i), sh)[0];
-      const l = st.pop();
-      if (op === '=') ap(l === r);
-      else if (op === '<') ap(l < r);
-      else if (op === '>') ap(l > r);
-      else ap(String(l) + String(r));
-      continue;
-    }
-    if (tk.t === '<=' || tk.t === '>=' || tk.t === '<>') {
-      const op = tk.t;
-      i++;
-      const r = ev(toks.slice(i), sh)[0];
-      const l = st.pop();
-      if (op === '<=') ap(l <= r);
-      else if (op === '>=') ap(l >= r);
-      else ap(l !== r);
-      continue;
-    }
-    if (tk.t === '%') {
-      i++;
-      const r = ev(toks.slice(i), sh)[0];
-      const l = st.pop();
-      ap(l % r);
-      continue;
-    }
-    i++;
-  }
-  return st;
-}
-function evalFormula(src, sh) {
-  const toks = parse(src);
-  const v = ev(toks, sh)[0];
-  return typeof v === 'number' ? v : v;
-}
-function loadSheet(path) {
-  const src = readFileSync(path, 'utf8');
-  const rows = [];
-  for (const line of src.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const eq = /^\s*([A-Z]+\d+)\s*=\s*(.+)$/.exec(line);
-    if (eq) {
-      const [c, r] = colOf(eq[1]);
-      while (rows.length < r) rows.push([]);
-      rows[r - 1][c - 1] = { f: eq[2].trim() };
+function sheet(src) {
+  const lines = src.split(/\r?\n/);
+  const cells = new Map();
+  const set = (r, c, v) => cells.set(r + ':' + c, v);
+  const raw = (r, c) => cells.get(r + ':' + c);
+  const get = (r, c) => { const v = raw(r, c); return v === undefined ? 0 : v; };
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i].trim();
+    if (!ln) continue;
+    const eq = ln.indexOf('=');
+    if (eq > 0) {
+      const head = ln.slice(0, eq).trim();
+      const cm = /^\$?([A-Z]{1,3})\$?(\d+)$/.exec(head);
+      if (!cm) throw new Error('bad target ' + head);
+      const r = +cm[2], c = cm[1].charCodeAt(0) - 64;
+      const f = ln.slice(eq + 1);
+      set(r, c, evalTs(parse(f), get));
     } else {
-      const vals = line.split(',').map(s => {
-        const t = s.trim();
-        if (t === '') return 0;
-        const n = Number(t);
-        return isNaN(n) ? t : n;
-      });
-      rows.push(vals);
+      const parts = ln.split(',');
+      for (let j = 0; j < parts.length; j++) {
+        const p = parts[j].trim();
+        if (p === '') continue;
+        const nm = /^\$?([A-Z]{1,3})\$?(\d+)$/.exec(p);
+        if (nm) { const r = +nm[2], c = nm[1].charCodeAt(0) - 64; set(r, c, evalTs(parse(p), get)); }
+        else set(i + 1, j + 1, +p);
+      }
     }
   }
-  return rows;
+  return cells;
 }
-function resolve(rows) {
-  const sh = rows.map(r => r.map(c => typeof c === 'object' ? 0 : c));
-  for (let pass = 0; pass < 10; pass++) {
-    for (let r = 0; r < rows.length; r++)
-      for (let c = 0; c < (rows[r]?.length ?? 0); c++)
-        if (rows[r][c] && typeof rows[r][c] === 'object') {
-          const v = evalFormula(rows[r][c].f, sh);
-          sh[r][c] = typeof v === 'number' ? v : (typeof v === 'string' ? v : 0);
-        }
-  }
-  return sh;
-}
-function main() {
-  const files = readdirSync(I).filter(f => f.endsWith('.csv')).sort();
-  for (const f of files) {
-    const rows = loadSheet(join(I, f));
-    const sh = resolve(rows);
-    const out = sh.map(r => r.map(v => typeof v === 'number' ? v : JSON.stringify(v)).join(',')).join('\n');
-    writeFileSync(join(O, f.replace(/\.csv$/, '.out.csv')), out + '\n');
+const files = readdirSync(I).filter(f => f.endsWith('.csv')).sort();
+let out = '';
+for (const f of files) {
+  const src = readFileSync(join(I, f), 'utf8');
+  const cells = sheet(src);
+  const rows = new Set();
+  for (const k of cells.keys()) rows.add(+k.split(':')[0]);
+  const maxR = rows.size ? Math.max(...rows) : 0;
+  const maxC = cells.size ? Math.max(...[...cells.keys()].map(k => +k.split(':')[1])) : 0;
+  out += '== ' + f + '\n';
+  for (let r = 1; r <= maxR; r++) {
+    const line = [];
+    for (let c = 1; c <= maxC; c++) { const v = cells.get(r + ':' + c); line.push(v === undefined ? '' : (typeof v === 'number' ? String(v) : String(v))); }
+    out += line.join(',') + '\n';
   }
 }
-main();
+writeFileSync(join(O, 'result.csv'), out);
