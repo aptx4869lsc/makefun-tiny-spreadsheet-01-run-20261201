@@ -11,725 +11,430 @@ type Sheet = Map<string, Cell>;
 
 const ERRORS = ['#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#N/A', '#NUM!', '#CIRC!'];
 
-function isError(v: Value): v is string {
-  return typeof v === 'string' && ERRORS.includes(v);
+function err(code: string): Error {
+  return { error: code } as Error;
 }
 
-function err(e: string): Value { return e; }
-
-function isBlank(v: Value): boolean {
-  return v === null || v === '' || (typeof v === 'string' && v.trim() === '');
+function isErr(v: Value): v is Error {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) && 'error' in (v as object);
 }
 
-function toNumber(v: Value): number | string {
+function errVal(v: Value): string {
+  return isErr(v) ? (v as Error).error : '';
+}
+
+function tokenize(src: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { i++; continue; }
+    if (c === '"') {
+      let s = '"';
+      i++;
+      while (i < n && src[i] !== '"') {
+        if (src[i] === '\\' && i + 1 < n) { s += src[i] + src[i + 1]; i += 2; continue; }
+        s += src[i]; i++;
+      }
+      if (i < n) { s += '"'; i++; }
+      tokens.push(s);
+      continue;
+    }
+    if (/[A-Za-z_]/.test(c)) {
+      let s = '';
+      while (i < n && /[A-Za-z0-9_.]/.test(src[i])) { s += src[i]; i++; }
+      tokens.push(s);
+      continue;
+    }
+    if (/[0-9.]/.test(c)) {
+      let s = '';
+      while (i < n && /[0-9.eE+-]/.test(src[i])) {
+        if ((src[i] === '+' || src[i] === '-') && !/[eE]$/.test(s)) break;
+        s += src[i]; i++;
+      }
+      tokens.push(s);
+      continue;
+    }
+    if ('+-*/^&=<>%(),:!'.includes(c)) {
+      tokens.push(c); i++; continue;
+    }
+    tokens.push(c); i++;
+  }
+  return tokens;
+}
+
+const FUNCS1 = new Set(['SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNT', 'LEN', 'YEAR', 'MONTH', 'DAY']);
+const FUNCS2 = new Set(['IF', 'VLOOKUP', 'INDEX', 'MATCH', 'CONCAT', 'LEFT', 'RIGHT', 'DATE']);
+
+function parseRef(tokens: string[], pos: number): { ref: string; abs: boolean; pos: number } {
+  let abs = false;
+  if (tokens[pos] === '$') { abs = true; pos++; }
+  const m = /^([A-Za-z]+)(\d+)$/.exec(tokens[pos] || '');
+  if (!m) throw err('#REF!');
+  return { ref: m[1].toUpperCase() + m[2], abs, pos: pos + 1 };
+}
+
+function colToNum(col: string): number {
+  let n = 0;
+  for (const c of col) n = n * 26 + (c.charCodeAt(0) - 64);
+  return n;
+}
+
+function numToCol(n: number): string {
+  let s = '';
+  while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); }
+  return s;
+}
+
+function parseRange(tokens: string[], pos: number): { refs: string[]; pos: number } {
+  const a = parseRef(tokens, pos);
+  let refs: string[] = [a.ref];
+  if (tokens[a.pos] === ':') {
+    const b = parseRef(tokens, a.pos + 1);
+    const ma = /^([A-Za-z]+)(\d+)$/.exec(a.ref);
+    const mb = /^([A-Za-z]+)(\d+)$/.exec(b.ref);
+    const c1 = colToNum(ma![1]), r1 = +ma![2], c2 = colToNum(mb![1]), r2 = +mb![2];
+    const cMin = Math.min(c1, c2), cMax = Math.max(c1, c2), rMin = Math.min(r1, r2), rMax = Math.max(r1, r2);
+    refs = [];
+    for (let r = rMin; r <= rMax; r++)
+      for (let c = cMin; c <= cMax; c++)
+        refs.push(numToCol(c) + r);
+  }
+  return { refs, pos: a.ref === undefined ? a.pos : (tokens[a.pos] === ':' ? bEnd(tokens, a.pos) : a.pos) };
+}
+
+function bEnd(tokens: string[], pos: number): number {
+  return pos + 1;
+}
+
+function parseFormula(src: string): any {
+  const tokens = tokenize(src);
+  let pos = 0;
+  function peek(): string { return tokens[pos] || ''; }
+  function eat(): string { return tokens[pos++] || ''; }
+  function parseExpr(): any { return parseCompare(); }
+  function parseCompare(): any {
+    let left = parseAdd();
+    while (peek() === '=' || peek() === '<' || peek() === '>' || peek() === '<=' || peek() === '>=') {
+      const op = eat();
+      const right = parseAdd();
+      left = { op, left, right };
+    }
+    return left;
+  }
+  function parseAdd(): any {
+    let left = parseMul();
+    while (peek() === '+' || peek() === '-') {
+      const op = eat();
+      const right = parseMul();
+      left = { op, left, right };
+    }
+    return left;
+  }
+  function parseMul(): any {
+    let left = parsePow();
+    while (peek() === '*' || peek() === '/' || peek() === '%') {
+      const op = eat();
+      const right = parsePow();
+      left = { op, left, right };
+    }
+    return left;
+  }
+  function parsePow(): any {
+    let left = parseUnary();
+    if (peek() === '^') { eat(); const right = parsePow(); return { op: '^', left, right }; }
+    return left;
+  }
+  function parseUnary(): any {
+    if (peek() === '-') { eat(); return { op: 'neg', arg: parseUnary() }; }
+    if (peek() === '+') { eat(); return parseUnary(); }
+    return parsePrimary();
+  }
+  function parsePrimary(): any {
+    const t = peek();
+    if (t === '(') { eat(); const e = parseExpr(); if (peek() === ')') eat(); return e; }
+    if (t === '"') { eat(); return { lit: eat() }; }
+    if (/^[0-9.]/.test(t)) { eat(); return { num: t }; }
+    if (/^[A-Za-z_]/.test(t)) {
+      const name = eat().toUpperCase();
+      if (peek() === '(' && (FUNCS1.has(name) || FUNCS2.has(name))) {
+        eat();
+        const args: any[] = [];
+        if (peek() !== ')') {
+          args.push(parseExpr());
+          while (peek() === ',') { eat(); args.push(parseExpr()); }
+        }
+        if (peek() === ')') eat();
+        return { func: name, args };
+      }
+      if (peek() === '!') { eat(); return { ref: eat() }; }
+      const r = parseRange(tokens, pos - 1);
+      pos = r.pos;
+      return { range: r.refs };
+    }
+    eat();
+    return { lit: t };
+  }
+  const ast = parseExpr();
+  return ast;
+}
+
+function coerceNum(v: Value): number {
+  if (v === null || v === '') return 0;
   if (typeof v === 'boolean') return v ? 1 : 0;
-  if (v === null) return 0;
-  if (typeof v === 'number') return isNaN(v) ? '#VALUE!' : v;
-  const s = v.trim();
-  if (s === '') return 0;
-  if (/^[+-]?\d+(\.\d+)?$/.test(s)) {
+  if (typeof v === 'number') return v;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (s === '') return 0;
     const n = Number(s);
-    return isNaN(n) ? '#VALUE!' : n;
+    if (!isNaN(n)) return n;
+    return NaN;
   }
-  if (/^[+-]?(\d+\.\d*|\.\d+)([eE][+-]?\d+)?$/.test(s)) {
-    const n = Number(s);
-    return isNaN(n) ? '#VALUE!' : n;
-  }
-  return '#VALUE!';
+  return NaN;
 }
 
-function toText(v: Value): string {
+function coerceText(v: Value): string {
   if (v === null) return '';
   if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
-  if (typeof v === 'number') {
-    if (!isFinite(v)) return v > 0 ? '#NUM!' : '#NUM!';
-    if (Number.isInteger(v) && Math.abs(v) < 1e15) return String(v);
-    return String(v);
-  }
+  if (typeof v === 'number') return String(v);
   return String(v);
 }
 
-function coerce(v: Value, want: 'number' | 'text'): number | string {
-  if (want === 'number') {
-    if (typeof v === 'boolean') return v ? 1 : 0;
-    if (v === null) return 0;
-    if (typeof v === 'number') return v;
-    const s = String(v).trim();
-    if (s === '') return 0;
-    const n = Number(s);
-    return isNaN(n) ? '#VALUE!' : n;
+function compare(a: Value, b: Value): number {
+  const an = typeof a === 'number' || typeof a === 'boolean' || (typeof a === 'string' && !isNaN(Number(a)));
+  const bn = typeof b === 'number' || typeof b === 'boolean' || (typeof b === 'string' && !isNaN(Number(b)));
+  if (an && bn) return coerceNum(a) - coerceNum(b);
+  if (an && !bn) return 1;
+  if (!an && bn) return -1;
+  return coerceText(a).toLowerCase().localeCompare(coerceText(b).toLowerCase());
+}
+
+function evalAst(node: any, sheet: Sheet, depth: number): Value {
+  if (node === null || node === undefined) return null;
+  if (typeof node === 'number' || typeof node === 'string' || typeof node === 'boolean') return node;
+  if (Array.isArray(node)) return node.map((n) => evalAst(n, sheet, depth));
+  if (node.lit !== undefined) {
+    if (typeof node.lit === 'string' && node.lit.startsWith('"')) return node.lit.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    if (node.lit === 'TRUE') return true;
+    if (node.lit === 'FALSE') return false;
+    if (!isNaN(Number(node.lit))) return Number(node.lit);
+    return node.lit;
   }
-  return toText(v);
-}
-
-function num(v: Value): number {
-  const n = coerce(v, 'number');
-  if (typeof n === 'string') throw new Error(n);
-  return n;
-}
-
-function cmp(a: Value, b: Value): number {
-  const an = coerce(a, 'number');
-  const bn = coerce(b, 'number');
-  if (typeof an === 'string' || typeof bn === 'string') {
-    const at = toText(a).toLowerCase();
-    const bt = toText(b).toLowerCase();
-    if (at < bt) return -1;
-    if (at > bt) return 1;
-    return 0;
-  }
-  return (an as number) - (bn as number);
-}
-
-function parseRef(ref: string): { col: number; row: number } {
-  const m = /^([A-Z]+)([0-9]+)$/.exec(ref.toUpperCase());
-  if (!m) throw new Error('#REF!');
-  let col = 0;
-  for (let i = 0; i < m[1].length; i++) col = col * 26 + (m[1].charCodeAt(i) - 64);
-  return { col, row: parseInt(m[2], 10) };
-}
-
-function colName(col: number): string {
-  let s = '';
-  while (col > 0) {
-    const r = (col - 1) % 26;
-    s = String.fromCharCode(65 + r) + s;
-    col = Math.floor((col - 1) / 26);
-  }
-  return s;
-}
-
-function refName(col: number, row: number): string {
-  return colName(col) + row;
-}
-
-function parseRange(range: string): { from: { col: number; row: number }; to: { col: number; row: number } } {
-  const parts = range.split(':');
-  if (parts.length !== 2) throw new Error('#REF!');
-  const from = parseRef(parts[0]);
-  const to = parseRef(parts[1]);
-  return { from, to };
-}
-
-function expandRange(range: string): string[] {
-  const { from, to } = parseRange(range);
-  const c1 = Math.min(from.col, to.col);
-  const c2 = Math.max(from.col, to.col);
-  const r1 = Math.min(from.row, to.row);
-  const r2 = Math.max(from.row, to.row);
-  const refs: string[] = [];
-  for (let r = r1; r <= r2; r++) {
-    for (let c = c1; c <= c2; c++) {
-      refs.push(refName(c, r));
-    }
-  }
-  return refs;
-}
-
-function getCell(sheet: Sheet, ref: string): Value {
-  const cell = sheet.get(ref.toUpperCase());
-  if (!cell) return null;
-  return cell.value;
-}
-
-function getRange(sheet: Sheet, range: string): Value[] {
-  return expandRange(range).map(r => getCell(sheet, r));
-}
-
-function getRangeNumbers(sheet: Sheet, range: string): number[] {
-  const vals = getRange(sheet, range);
-  const out: number[] = [];
-  for (const v of vals) {
-    if (isBlank(v)) continue;
-    const n = coerce(v, 'number');
-    if (typeof n === 'string') continue;
-    out.push(n);
-  }
-  return out;
-}
-
-function getRangeTexts(sheet: Sheet, range: string): string[] {
-  return getRange(sheet, range).map(v => toText(v));
-}
-
-function excelSerialToDate(serial: number): number {
-  const epoch = Date.UTC(1899, 11, 30);
-  const ms = epoch + serial * 86400000;
-  return new Date(ms).getTime();
-}
-
-function dateToSerial(date: number): number {
-  const epoch = Date.UTC(1899, 11, 30);
-  return (date - epoch) / 86400000;
-}
-
-function pad2(n: number): string {
-  return n < 10 ? '0' + n : String(n);
-}
-
-function pad4(n: number): string {
-  return n < 10 ? '000' + n : n < 100 ? '00' + n : n < 1000 ? '0' + n : String(n);
-}
-
-function dateToText(serial: number): string {
-  const ms = excelSerialToDate(serial);
-  const d = new Date(ms);
-  const y = d.getUTCFullYear();
-  const m = d.getUTCMonth() + 1;
-  const day = d.getUTCDate();
-  return `${pad4(y)}-${pad2(m)}-${pad2(day)}`;
-}
-
-function yearOf(serial: number): number {
-  return new Date(excelSerialToDate(serial)).getUTCFullYear();
-}
-
-function monthOf(serial: number): number {
-  return new Date(excelSerialToDate(serial)).getUTCMonth() + 1;
-}
-
-function dayOf(serial: number): number {
-  return new Date(excelSerialToDate(serial)).getUTCDate();
-}
-
-function serialFromParts(y: number, m: number, d: number): number {
-  const date = Date.UTC(y, m - 1, d);
-  return dateToSerial(date);
-}
-
-function roundHalfUp(n: number): number {
-  return Math.sign(n) * Math.floor(Math.abs(n) + 0.5);
-}
-
-function roundTo15(n: number): number {
-  if (!isFinite(n)) return n;
-  const s = n.toExponential(15);
-  const m = /^(-?\d+\.\d+)[eE]([+-]?\d+)$/.exec(s);
-  if (m) {
-    const mantissa = Number(m[1]);
-    const exp = parseInt(m[2], 10);
-    return mantissa * Math.pow(10, exp);
-  }
-  return n;
-}
-
-function formatNumber(n: number): string {
-  if (!isFinite(n)) return '#NUM!';
-  if (Number.isInteger(n) && Math.abs(n) < 1e15) return String(n);
-  const s = String(n);
-  return s;
-}
-
-function formatValue(v: Value): string {
-  if (v === null) return '';
-  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
-  if (typeof v === 'number') return formatNumber(v);
-  return JSON.stringify(String(v));
-}
-
-class Evaluator {
-  sheet: Sheet;
-  stack: string[] = [];
-  evaluating: Set<string> = new Set();
-  results: Map<string, Value> = new Map();
-
-  constructor(sheet: Sheet) {
-    this.sheet = sheet;
-  }
-
-  evalCell(ref: string): Value {
-    const key = ref.toUpperCase();
-    if (this.results.has(key)) return this.results.get(key)!;
-    const cell = this.sheet.get(key);
+  if (node.ref !== undefined) {
+    const cell = sheet.get(node.ref);
     if (!cell) return null;
-    if (!cell.formula) return cell.value;
-    if (this.evaluating.has(key)) {
-      return err('#CIRC!');
+    if (cell.formula) {
+      if (depth > 100) return err('#CIRC!');
+      return evalAst(parseFormula(cell.raw.slice(1)), sheet, depth + 1);
     }
-    this.evaluating.add(key);
-    this.stack.push(key);
-    let result: Value;
-    try {
-      result = this.evalFormula(cell.raw);
-    } catch (e) {
-      result = err(e instanceof Error && ERRORS.includes(e.message) ? e.message : '#VALUE!');
-    }
-    this.evaluating.delete(key);
-    this.stack.pop();
-    this.results.set(key, result);
-    return result;
+    return cell.value;
   }
+  if (node.range !== undefined) {
+    const vals: Value[] = [];
+    for (const ref of node.range) {
+      const cell = sheet.get(ref);
+      vals.push(cell ? cell.value : null);
+    }
+    return vals;
+  }
+  if (node.op !== undefined) {
+    if (node.op === 'neg') {
+      const v = evalAst(node.arg, sheet, depth);
+      if (isErr(v)) return v;
+      const n = coerceNum(v);
+      if (isNaN(n)) return err('#VALUE!');
+      return -n;
+    }
+    const l = evalAst(node.left, sheet, depth);
+    const r = evalAst(node.right, sheet, depth);
+    if (isErr(l)) return l;
+    if (isErr(r)) return r;
+    if (node.op === '+') return coerceNum(l) + coerceNum(r);
+    if (node.op === '-') return coerceNum(l) - coerceNum(r);
+    if (node.op === '*') return coerceNum(l) * coerceNum(r);
+    if (node.op === '/') { const d = coerceNum(r); if (d === 0) return err('#DIV/0!'); return coerceNum(l) / d; }
+    if (node.op === '^') { const b = coerceNum(r); const a = coerceNum(l); if (b < 0 && !Number.isInteger(a)) return err('#NUM!'); return Math.pow(a, b); }
+    if (node.op === '%') { const d = coerceNum(r); if (d === 0) return err('#DIV/0!'); return coerceNum(l) / d / 100; }
+    if (node.op === '=') return compare(l, r) === 0;
+    if (node.op === '<') return compare(l, r) < 0;
+    if (node.op === '>') return compare(l, r) > 0;
+    if (node.op === '<=') return compare(l, r) <= 0;
+    if (node.op === '>=') return compare(l, r) >= 0;
+  }
+  if (node.func !== undefined) {
+    return evalFunc(node.func, node.args, sheet, depth);
+  }
+  return null;
+}
 
-  evalFormula(raw: string): Value {
-    const expr = raw.slice(1).trim();
-    return this.parseExpr(expr, 0).value;
+function evalFunc(name: string, args: any[], sheet: Sheet, depth: number): Value {
+  const ev = (a: any) => evalAst(a, sheet, depth);
+  if (name === 'IF') {
+    const c = ev(args[0]);
+    if (isErr(c)) return c;
+    if (c) return ev(args[1]);
+    return args[2] ? ev(args[2]) : false;
   }
+  if (name === 'SUM') {
+    let s = 0;
+    for (const a of args) { const v = ev(a); if (isErr(v)) return v; if (Array.isArray(v)) { for (const x of v) { if (x !== null && x !== '') s += coerceNum(x); } } else if (v !== null && v !== '') s += coerceNum(v); }
+    return s;
+  }
+  if (name === 'AVERAGE') {
+    let s = 0, c = 0;
+    for (const a of args) { const v = ev(a); if (isErr(v)) return v; if (Array.isArray(v)) { for (const x of v) { if (x !== null && x !== '') { s += coerceNum(x); c++; } } } else if (v !== null && v !== '') { s += coerceNum(v); c++; } }
+    if (c === 0) return err('#DIV/0!');
+    return s / c;
+  }
+  if (name === 'MIN' || name === 'MAX') {
+    let best: number | null = null;
+    for (const a of args) { const v = ev(a); if (isErr(v)) return v; const vals = Array.isArray(v) ? v : [v]; for (const x of vals) { if (x === null || x === '') continue; const n = coerceNum(x); if (isNaN(n)) continue; if (best === null || (name === 'MIN' ? n < best : n > best)) best = n; } }
+    return best === null ? 0 : best;
+  }
+  if (name === 'COUNT') {
+    let c = 0;
+    for (const a of args) { const v = ev(a); if (isErr(v)) return v; const vals = Array.isArray(v) ? v : [v]; for (const x of vals) { if (x !== null && x !== '' && !isNaN(coerceNum(x))) c++; } }
+    return c;
+  }
+  if (name === 'CONCAT') {
+    let s = '';
+    for (const a of args) { const v = ev(a); if (isErr(v)) return v; s += coerceText(v); }
+    return s;
+  }
+  if (name === 'LEFT' || name === 'RIGHT') {
+    const v = ev(args[0]); if (isErr(v)) return v;
+    const s = coerceText(v);
+    let n = ev(args[1]); if (isErr(n)) return n; n = coerceNum(n);
+    if (isNaN(n)) n = 1;
+    n = Math.floor(n);
+    return name === 'LEFT' ? s.slice(0, n) : s.slice(Math.max(0, s.length - n));
+  }
+  if (name === 'LEN') {
+    const v = ev(args[0]); if (isErr(v)) return v;
+    return coerceText(v).length;
+  }
+  if (name === 'DATE') {
+    const y = ev(args[0]); if (isErr(y)) return y;
+    const m = ev(args[1]); if (isErr(m)) return m;
+    const d = ev(args[2]); if (isErr(d)) return d;
+    return dateSerial(coerceNum(y), coerceNum(m), coerceNum(d));
+  }
+  if (name === 'YEAR' || name === 'MONTH' || name === 'DAY') {
+    const v = ev(args[0]); if (isErr(v)) return v;
+    const n = coerceNum(v);
+    if (isNaN(n)) return err('#VALUE!');
+    const dt = fromSerial(n);
+    if (name === 'YEAR') return dt.year;
+    if (name === 'MONTH') return dt.month;
+    return dt.day;
+  }
+  if (name === 'VLOOKUP') {
+    const needle = ev(args[0]); if (isErr(needle)) return needle;
+    const table = ev(args[1]); if (isErr(table)) return table;
+    if (!Array.isArray(table)) return err('#VALUE!');
+    const col = coerceNum(ev(args[2])); if (isErr(col)) return col;
+    const range = +col;
+    const exact = args[3] ? ev(args[3]) : false;
+    for (const row of table) {
+      if (!Array.isArray(row)) return err('#VALUE!');
+      if (row.length < range) continue;
+      const key = row[0];
+      if (exact ? compare(needle, key) === 0 : compare(needle, key) >= 0) return row[range - 1];
+    }
+    return err('#N/A');
+  }
+  if (name === 'INDEX') {
+    const range = ev(args[0]); if (isErr(range)) return err;
+    if (!Array.isArray(range)) return err('#VALUE!');
+    const ri = coerceNum(ev(args[1]));
+    const ci = args[2] ? coerceNum(ev(args[2])) : 1;
+    const r = Math.floor(ri) - 1;
+    const c = Math.floor(ci) - 1;
+    if (r < 0 || r >= range.length) return err('#REF!');
+    const row = range[r];
+    if (!Array.isArray(row)) return err('#REF!');
+    if (c < 0 || c >= row.length) return err('#REF!');
+    return row[c];
+  }
+  if (name === 'MATCH') {
+    const needle = ev(args[0]); if (isErr(needle)) return needle;
+    const range = ev(args[1]); if (isErr(range)) return err;
+    if (!Array.isArray(range)) return err('#VALUE!');
+    const m = args[2] ? ev(args[2]) : 1;
+    for (let i = 0; i < range.length; i++) {
+      if (compare(needle, range[i]) === 0) return i + 1;
+    }
+    return err('#N/A');
+  }
+  return err('#NAME?');
+}
 
-  parseExpr(s: string, pos: number): { value: Value; pos: number } {
-    return this.parseComparison(s, pos);
-  }
+function dateSerial(y: number, m: number, d: number): number {
+  return Math.floor(Date.UTC(y, m - 1, d) / 86400000) - 25569;
+}
 
-  parseComparison(s: string, pos: number): { value: Value; pos: number } {
-    let left = this.parseConcat(s, pos);
-    pos = left.pos;
-    for (;;) {
-      const m = /^([<>=!]+)/.exec(s.slice(pos));
-      if (!m) break;
-      const op = m[1];
-      pos += m[0].length;
-      const right = this.parseConcat(s, pos);
-      pos = right.pos;
-      const lv = left.value;
-      const rv = right.value;
-      let result = false;
-      if (op === '=') result = cmp(lv, rv) === 0;
-      else if (op === '<>') result = cmp(lv, rv) !== 0;
-      else if (op === '<') result = cmp(lv, rv) < 0;
-      else if (op === '>') result = cmp(lv, rv) > 0;
-      else if (op === '<=') result = cmp(lv, rv) <= 0;
-      else if (op === '>=') result = cmp(lv, rv) >= 0;
-      else break;
-      left = { value: result, pos };
-    }
-    return left;
-  }
-
-  parseConcat(s: string, pos: number): { value: Value; pos: number } {
-    let left = this.parseAddSub(s, pos);
-    pos = left.pos;
-    for (;;) {
-      const m = /^&/.exec(s.slice(pos));
-      if (!m) break;
-      pos += 1;
-      const right = this.parseAddSub(s, pos);
-      pos = right.pos;
-      const lv = toText(left.value);
-      const rv = toText(right.value);
-      left = { value: lv + rv, pos };
-    }
-    return left;
-  }
-
-  parseAddSub(s: string, pos: number): { value: Value; pos: number } {
-    let left = this.parseMulDiv(s, pos);
-    pos = left.pos;
-    for (;;) {
-      const m = /^([+-])/.exec(s.slice(pos));
-      if (!m) break;
-      const op = m[1];
-      pos += 1;
-      const right = this.parseMulDiv(s, pos);
-      pos = right.pos;
-      const ln = num(left.value);
-      const rn = num(right.value);
-      if (typeof ln === 'string' || typeof rn === 'string') {
-        left = { value: err(typeof ln === 'string' ? ln : (rn as string)), pos };
-        break;
-      }
-      left = { value: op === '+' ? ln + rn : ln - rn, pos };
-    }
-    return left;
-  }
-
-  parseMulDiv(s: string, pos: number): { value: Value; pos: number } {
-    let left = this.parsePercent(s, pos);
-    pos = left.pos;
-    for (;;) {
-      const m = /^([*/%])/.exec(s.slice(pos));
-      if (!m) break;
-      const op = m[1];
-      pos += 1;
-      const right = this.parsePercent(s, pos);
-      pos = right.pos;
-      if (op === '%') {
-        const ln = num(left.value);
-        if (typeof ln === 'string') { left = { value: err(ln), pos }; break; }
-        left = { value: ln / 100, pos };
-        continue;
-      }
-      const ln = num(left.value);
-      const rn = num(right.value);
-      if (typeof ln === 'string' || typeof rn === 'string') {
-        left = { value: err(typeof ln === 'string' ? ln : (rn as string)), pos };
-        break;
-      }
-      if (op === '*') left = { value: ln * rn, pos };
-      else {
-        if (rn === 0) { left = { value: err('#DIV/0!'), pos }; break; }
-        left = { value: ln / rn, pos };
-      }
-    }
-    return left;
-  }
-
-  parsePercent(s: string, pos: number): { value: Value; pos: number } {
-    let left = this.parseUnary(s, pos);
-    pos = left.pos;
-    return left;
-  }
-
-  parseUnary(s: string, pos: number): { value: Value; pos: number } {
-    const m = /^([+-])/.exec(s.slice(pos));
-    if (m) {
-      pos += 1;
-      const right = this.parseUnary(s, pos);
-      pos = right.pos;
-      const v = right.value;
-      const n = num(v);
-      if (typeof n === 'string') return { value: err(n), pos };
-      return { value: m[1] === '-' ? -n : n, pos };
-    }
-    return this.parsePrimary(s, pos);
-  }
-
-  parsePrimary(s: string, pos: number): { value: Value; pos: number } {
-    const rest = s.slice(pos);
-    const fm = /^([A-Z]+\$?[0-9]+)/.exec(rest);
-    if (fm) {
-      let ref = fm[1];
-      let colAbs = false;
-      let rowAbs = false;
-      let i = 0;
-      if (ref[0] === '$') { colAbs = true; i = 1; }
-      const ci = ref.indexOf('$', i);
-      if (ci > 0) { rowAbs = true; ref = ref.slice(0, ci) + ref.slice(ci + 1); }
-      else { ref = ref.replace(/\$/g, ''); }
-      const parsed = parseRef(ref);
-      pos += fm[0].length;
-      const rm = /^:/.exec(s.slice(pos));
-      if (rm) {
-        pos += 1;
-        const rm2 = /^([A-Z]+\$?[0-9]+)/.exec(s.slice(pos));
-        if (!rm2) throw new Error('#REF!');
-        let ref2 = rm2[1];
-        ref2 = ref2.replace(/\$/g, '');
-        const parsed2 = parseRef(ref2);
-        const c1 = colAbs ? parsed.col : parsed.col;
-        const r1 = rowAbs ? parsed.row : parsed.row;
-        const c2 = parsed2.col;
-        const r2 = parsed2.row;
-        const refs = expandRange(refName(c1, r1) + ':' + refName(c2, r2));
-        const vals: Value[] = [];
-        for (const r of refs) {
-          vals.push(this.evalCell(r));
-        }
-        return { value: vals, pos };
-      }
-      return { value: this.evalCell(ref), pos };
-    }
-    const nm = /^([A-Z_][A-Z0-9_.]*)/.exec(rest);
-    if (nm) {
-      const name = nm[1];
-      pos += nm[0].length;
-      if (s.slice(pos).startsWith('(')) {
-        return this.parseFunction(name, s, pos);
-      }
-      if (name === 'TRUE') return { value: true, pos };
-      if (name === 'FALSE') return { value: false, pos };
-      return { value: err('#NAME?'), pos };
-    }
-    const cm = /^'([^']*)'/.exec(rest);
-    if (cm) {
-      return { value: cm[1], pos: pos + cm[0].length };
-    }
-    const sm = /^"([^"]*)"/.exec(rest);
-    if (sm) {
-      return { value: sm[1], pos: pos + sm[0].length };
-    }
-    const nm2 = /^(-?\d+(\.\d+)?([eE][+-]?\d+)?|-\.\d+)/.exec(rest);
-    if (nm2) {
-      const n = Number(nm2[0]);
-      return { value: n, pos: pos + nm2[0].length };
-    }
-    if (rest.startsWith('#')) {
-      const em = /^(#[A-Z/!?]+)/.exec(rest);
-      if (em) return { value: em[1], pos: pos + em[0].length };
-    }
-    throw new Error('#VALUE!');
-  }
-
-  parseFunction(name: string, s: string, pos: number): { value: Value; pos: number } {
-    pos += 1;
-    let args: Value[] = [];
-    let argRanges: string[][] = [];
-    let argRaw: string[] = [];
-    if (s.slice(pos) !== ')') {
-      for (;;) {
-        const start = pos;
-        const parsed = this.parseExpr(s, pos);
-        pos = parsed.pos;
-        const argText = s.slice(start, pos);
-        argRaw.push(argText);
-        args.push(parsed.value);
-        const rm = /^,/.exec(s.slice(pos));
-        if (rm) { pos += 1; continue; }
-        break;
-      }
-    }
-    const rm = /^\)/.exec(s.slice(pos));
-    if (!rm) throw new Error('#VALUE!');
-    pos += 1;
-    return { value: this.callFunction(name.toUpperCase(), args, argRaw), pos };
-  }
-
-  callFunction(name: string, args: Value[], argRaw: string[]): Value {
-    switch (name) {
-      case 'IF': {
-        if (args.length < 2) return err('#VALUE!');
-        const cond = num(args[0]);
-        if (typeof cond === 'string') return err(cond);
-        if (cond) return args[1];
-        if (args.length >= 3) return args[2];
-        return false;
-      }
-      case 'SUM': {
-        let total = 0;
-        for (const a of args) {
-          if (Array.isArray(a)) {
-            for (const v of a) {
-              if (isBlank(v)) continue;
-              const n = num(v);
-              if (typeof n === 'string') return err(n);
-              total += n;
-            }
-          } else if (isBlank(a)) continue;
-          else {
-            const n = num(a);
-            if (typeof n === 'string') return err(n);
-            total += n;
-          }
-        }
-        return total;
-      }
-      case 'AVERAGE': {
-        let total = 0;
-        let count = 0;
-        for (const a of args) {
-          const vals = Array.isArray(a) ? a : [a];
-          for (const v of vals) {
-            if (isBlank(v)) continue;
-            const n = num(v);
-            if (typeof n === 'string') return err(n);
-            total += n;
-            count++;
-          }
-        }
-        if (count === 0) return err('#DIV/0!');
-        return total / count;
-      }
-      case 'MIN': {
-        let min: number | null = null;
-        for (const a of args) {
-          const vals = Array.isArray(a) ? a : [a];
-          for (const v of vals) {
-            if (isBlank(v)) continue;
-            const n = num(v);
-            if (typeof n === 'string') return err(n);
-            if (min === null || n < min) min = n;
-          }
-        }
-        return min === null ? 0 : min;
-      }
-      case 'MAX': {
-        let max: number | null = null;
-        for (const a of args) {
-          const vals = Array.isArray(a) ? a : [a];
-          for (const v of vals) {
-            if (isBlank(v)) continue;
-            const n = num(v);
-            if (typeof n === 'string') return err(n);
-            if (max === null || n > max) max = n;
-          }
-        }
-        return max === null ? 0 : max;
-      }
-      case 'COUNT': {
-        let count = 0;
-        for (const a of args) {
-          const vals = Array.isArray(a) ? a : [a];
-          for (const v of vals) {
-            if (isBlank(v)) continue;
-            const n = num(v);
-            if (typeof n === 'string') continue;
-            count++;
-          }
-        }
-        return count;
-      }
-      case 'VLOOKUP': {
-        if (args.length < 3) return err('#VALUE!');
-        const lookup = args[0];
-        const table = args[1];
-        const colIndex = num(args[2]);
-        if (typeof colIndex === 'string') return err(colIndex);
-        const rangeIdx = parseInt(String(colIndex), 10);
-        if (isNaN(rangeIdx) || rangeIdx < 1) return err('#VALUE!');
-        const rows: Value[][] = [];
-        if (Array.isArray(table)) {
-          for (const row of table) {
-            if (Array.isArray(row)) rows.push(row);
-            else rows.push([row]);
-          }
-        } else {
-          rows.push([table]);
-        }
-        const texts = rows.map(r => r.map(v => toText(v).toLowerCase()));
-        const lookupText = toText(lookup).toLowerCase();
-        for (let i = 0; i < rows.length; i++) {
-          if (texts[i][0] === lookupText) {
-            if (rangeIdx > rows[i].length) return err('#REF!');
-            return rows[i][rangeIdx - 1];
-          }
-        }
-        return err('#N/A');
-      }
-      case 'INDEX': {
-        if (args.length < 2) return err('#VALUE!');
-        const arr = args[0];
-        const rowIdx = num(args[1]);
-        if (typeof rowIdx === 'string') return err(rowIdx);
-        const r = Math.round(rowIdx);
-        const rows: Value[][] = [];
-        if (Array.isArray(arr)) {
-          for (const row of arr) {
-            if (Array.isArray(row)) rows.push(row);
-            else rows.push([row]);
-          }
-        } else {
-          rows.push([arr]);
-        }
-        if (r < 1 || r > rows.length) return err('#REF!');
-        if (args.length >= 3) {
-          const colIdx = num(args[2]);
-          if (typeof colIdx === 'string') return err(colIdx);
-          const c = Math.round(colIdx);
-          if (c < 1 || c > rows[r - 1].length) return err('#REF!');
-          return rows[r - 1][c - 1];
-        }
-        return rows[r - 1][0];
-      }
-      case 'MATCH': {
-        if (args.length < 2) return err('#VALUE!');
-        const lookup = args[0];
-        const arr = args[1];
-        const rows: Value[] = [];
-        if (Array.isArray(arr)) {
-          for (const row of arr) {
-            if (Array.isArray(row)) rows.push(...row);
-            else rows.push(row);
-          }
-        } else {
-          rows.push(arr);
-        }
-        const lookupText = toText(lookup).toLowerCase();
-        for (let i = 0; i < rows.length; i++) {
-          if (toText(rows[i]).toLowerCase() === lookupText) return i + 1;
-        }
-        return err('#N/A');
-      }
-      case 'CONCAT':
-      case 'CONCATENATE': {
-        let s = '';
-        for (const a of args) s += toText(a);
-        return s;
-      }
-      case 'LEFT': {
-        if (args.length < 1) return err('#VALUE!');
-        const text = toText(args[0]);
-        const n = args.length >= 2 ? num(args[1]) : 1;
-        if (typeof n === 'string') return err(n);
-        return text.slice(0, Math.max(0, Math.round(n)));
-      }
-      case 'RIGHT': {
-        if (args.length < 1) return err('#VALUE!');
-        const text = toText(args[0]);
-        const n = args.length >= 2 ? num(args[1]) : 1;
-        if (typeof n === 'string') return err(n);
-        return text.slice(Math.max(0, text.length - Math.round(n)));
-      }
-      case 'LEN': {
-        if (args.length < 1) return err('#VALUE!');
-        return toText(args[0]).length;
-      }
-      case 'DATE': {
-        if (args.length < 3) return err('#VALUE!');
-        const y = num(args[0]);
-        const m = num(args[1]);
-        const d = num(args[2]);
-        if (typeof y === 'string' || typeof m === 'string' || typeof d === 'string') return err('#VALUE!');
-        return serialFromParts(Math.round(y), Math.round(m), Math.round(d));
-      }
-      case 'YEAR': {
-        if (args.length < 1) return err('#VALUE!');
-        const s = num(args[0]);
-        if (typeof s === 'string') return err(s);
-        return yearOf(s);
-      }
-      case 'MONTH': {
-        if (args.length < 1) return err('#VALUE!');
-        const s = num(args[0]);
-        if (typeof s === 'string') return err(s);
-        return monthOf(s);
-      }
-      case 'DAY': {
-        if (args.length < 1) return err('#VALUE!');
-        const s = num(args[0]);
-        if (typeof s === 'string') return err(s);
-        return dayOf(s);
-      }
-      default:
-        return err('#NAME?');
-    }
-  }
+function fromSerial(serial: number): { year: number; month: number; day: number } {
+  const ms = Math.round((serial + 25569) * 86400000);
+  const dt = new Date(ms);
+  return { year: dt.getUTCFullYear(), month: dt.getUTCMonth() + 1, day: dt.getUTCDate() };
 }
 
 function loadSheet(path: string): Sheet {
   const sheet: Sheet = new Map();
-  const content = readFileSync(path, 'utf8');
-  const lines = content.split(/\r?\n/);
-  for (const line of lines) {
-    if (line === '') continue;
-    const tabIdx = line.indexOf('\t');
-    if (tabIdx < 0) continue;
-    const ref = line.slice(0, tabIdx).trim();
-    const raw = line.slice(tabIdx + 1);
-    const parsed = parseRef(ref);
-    const key = refName(parsed.col, parsed.row);
-    const formula = raw.startsWith('=');
+  const text = readFileSync(path, 'utf8');
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    const tab = line.indexOf('\t');
+    if (tab < 0) continue;
+    const ref = line.slice(0, tab).trim();
+    const raw = line.slice(tab + 1);
+    const isFormula = raw.startsWith('=');
     let value: Value = raw;
-    if (!formula) {
-      const trimmed = raw.trim();
-      if (trimmed === '') value = null;
-      else if (/^[+-]?\d+(\.\d+)?$/.test(trimmed)) value = Number(trimmed);
-      else if (trimmed === 'TRUE') value = true;
-      else if (trimmed === 'FALSE') value = false;
-      else value = raw;
+    if (!isFormula) {
+      if (raw === 'TRUE') value = true;
+      else if (raw === 'FALSE') value = false;
+      else if (!isNaN(Number(raw))) value = Number(raw);
     }
-    sheet.set(key, { raw, value, formula });
+    sheet.set(ref.toUpperCase(), { raw, value, formula: isFormula });
   }
   return sheet;
 }
 
-function evaluateInstance(id: string): string {
-  const workbookPath = join(INPUT_DIR, id, 'workbook.txt');
-  const sheet = loadSheet(workbookPath);
-  const evaluator = new Evaluator(sheet);
-  const lines: string[] = [];
-  const refs: string[] = [];
+function fmtNum(n: number): string {
+  if (!isFinite(n)) return '#NUM!';
+  if (Number.isInteger(n) && Math.abs(n) < 1e15) return String(n);
+  return String(n);
+}
+
+function fmtVal(v: Value): string {
+  if (v === null) return '';
+  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+  if (typeof v === 'number') return fmtNum(v);
+  if (isErr(v)) return (v as Error).error;
+  return JSON.stringify(String(v));
+}
+
+function solveInstance(id: string): void {
+  const sheet = loadSheet(join(INPUT_DIR, id, 'workbook.txt'));
+  const out: string[] = [];
   for (const [ref, cell] of sheet) {
-    if (cell.formula) refs.push(ref);
+    if (!cell.formula) continue;
+    const ast = parseFormula(cell.raw.slice(1));
+    const v = evalAst(ast, sheet, 0);
+    out.push(ref + '\t' + fmtVal(v));
   }
-  refs.sort();
-  for (const ref of refs) {
-    const value = evaluator.evalCell(ref);
-    lines.push(ref + '\t' + formatValue(value));
-  }
-  return lines.join('\n') + '\n';
+  const outDir = join(OUTPUT_DIR, id);
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, 'values.txt'), out.join('\n') + (out.length ? '\n' : ''), 'utf8');
 }
 
 for (const id of INSTANCES) {
-  const outputPath = join(OUTPUT_DIR, id);
-  mkdirSync(outputPath, { recursive: true });
-  const result = evaluateInstance(id);
-  writeFileSync(join(outputPath, 'values.txt'), result, 'utf8');
+  try {
+    solveInstance(id);
+  } catch (e) {
+    const outDir = join(OUTPUT_DIR, id);
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, 'values.txt'), '', 'utf8');
+  }
 }
