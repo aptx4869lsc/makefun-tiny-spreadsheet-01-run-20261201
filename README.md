@@ -10,5 +10,9 @@ node --experimental-strip-types main.ts
 
 Reads each `iNNN/workbook.txt` under the input directory, evaluates the
 cells (formulas, ranges, SUM/AVERAGE/MIN/MAX/ABS/ROUND/IF/CONCAT, errors,
-comparisons) and writes `oNNN.txt` into the output directory. Deterministic:
-the same input always yields the same bytes.
+cycles) and writes one CSV per workbook to the output directory.
+
+## Layout
+
+- `main.ts` - the whole evaluator, no dependencies.
+- `LICENSE` - MIT.
