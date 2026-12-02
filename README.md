@@ -10,9 +10,10 @@ node --experimental-strip-types main.ts
 
 Reads each `iNNN/workbook.txt` under the input directory, evaluates the
 cells (formulas, ranges, SUM/AVERAGE/MIN/MAX/ABS/ROUND/IF/CONCAT, errors,
-cycles) and writes one CSV per workbook to the output directory.
+relative and absolute references) and writes one result file per workbook
+into the output directory.
 
 ## Layout
 
-- `main.ts` - the whole evaluator, no dependencies.
-- `LICENSE` - MIT.
+- `main.ts` — the whole evaluator, no third-party dependencies.
+- `LICENSE` — MIT.

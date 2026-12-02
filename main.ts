@@ -1,7 +1,8 @@
 // make.fun tiny spreadsheet evaluator.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-const I = process.env.MAKEFUN_INPUT_DIR ?? '/input', O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const TOK = /\s*(?:(\d+(?:\.\d+)?)|("(?:[^"]|"")*")|(\$?[A-Z]\$?\d+(?::\$?[A-Z]\$?\d+)?)(?![\w.(])|([A-Za-z_][\w.]*)|(<>|<=|>=|[-+*/^&=<>%(),]))/y;
 const at = s => [s.charCodeAt(0) - 64, +s.slice(1)];
 const fl = Math.floor;
@@ -12,120 +13,130 @@ function parse(src) {
     TOK.lastIndex = i;
     m = TOK.exec(src);
     if (!m) throw new Error('bad token at ' + i);
-    ts.push(m[0]);
     i = TOK.lastIndex;
+    if (m[1] !== undefined) ts.push({ t: 0, v: +m[1] });
+    else if (m[2] !== undefined) ts.push({ t: 1, v: m[2].slice(1, -1).replace(/""/g, '"') });
+    else if (m[3] !== undefined) {
+      const c = m[3].indexOf(':');
+      if (c < 0) { const p = at(m[3].replace(/\$/g, '')); ts.push({ t: 2, c: p[0], r: p[1] }); }
+      else {
+        const a = at(m[3].slice(0, c).replace(/\$/g, ''));
+        const b = at(m[3].slice(c + 1).replace(/\$/g, ''));
+        ts.push({ t: 3, c1: a[0], r1: a[1], c2: b[0], r2: b[1] });
+      }
+    } else if (m[4] !== undefined) ts.push({ t: 4, v: m[4] });
+    else ts.push({ t: 5, v: m[6] });
   }
-  return ts;
-}
-function refs(t) {
-  if (t.length < 2 || t[0] !== '=') return null;
-  return parse(t.slice(1));
-}
-function rng(r, g) {
-  const [a, b] = r.split(':');
-  const [c1, r1] = at(a), [c2, r2] = at(b);
-  const out = [];
-  for (let rr = Math.min(r1, r2); rr <= Math.max(r1, r2); rr++)
-    for (let cc = Math.min(c1, c2); cc <= Math.max(c1, c2); cc++)
-      out.push([cc, rr]);
-  return out.map(([cc, rr]) => g[rr]?.[cc]);
-}
-function ev(toks, g) {
   let p = 0;
-  const pop = () => toks[p++];
-  const num = () => +pop();
-  const fn = () => pop();
+  function peek() { return ts[p]; }
+  function take() { return ts[p++]; }
+  function ws() { while (peek() && peek().t === 6 && /^\s+$/.test(peek().v)) p++; }
   function expr() {
-    let l = term();
+    ws();
+    let a = atom();
     for (;;) {
-      const t = pop();
-      if (t === '+') l += term();
-      else if (t === '-') l -= term();
-      else if (t === '&') l = l + term();
-      else { p--; return l; }
+      ws();
+      const o = peek();
+      if (o && o.t === 5 && (o.v === '+' || o.v === '-' || o.v === '*' || o.v === '/' || o.v === '^')) {
+        p++;
+        const b = atom();
+        a = { t: 7, op: o.v, l: a, r: b };
+      } else return a;
     }
-  }
-  function term() {
-    let l = unary();
-    for (;;) {
-      const t = pop();
-      if (t === '*') l *= unary();
-      else if (t === '/') l /= unary();
-      else { p--; return l; }
-    }
-  }
-  function unary() {
-    const t = pop();
-    if (t === '-') return -unary();
-    if (t === '+') return unary();
-    return atom();
   }
   function atom() {
-    const t = pop();
-    if (t === '(') { const v = expr(); pop(); return v; }
-    if (/^\d/.test(t)) return num();
-    if (/^"/.test(t)) return t.slice(1, -1).replace(/""/g, '"');
-    if (/^\$?[A-Z]\$?\d/.test(t)) {
-      const [c, r] = at(t.replace(/\$/g, ''));
-      const v = g[r]?.[c];
-      if (v === undefined) throw new Error('#REF!');
-      return v;
-    }
-    if (/^[A-Z]/.test(t)) {
-      const name = fn();
+    ws();
+    const tk = take();
+    if (!tk) throw new Error('unexpected end');
+    if (tk.t === 0 || tk.t === 1) return { t: 8, v: tk.v };
+    if (tk.t === 2) return { t: 9, c: tk.c, r: tk.r };
+    if (tk.t === 4) {
       const args = [];
-      if (pop() !== '(') throw new Error('bad fn');
-      if (pop() !== ')') {
+      ws();
+      if (peek() && peek().t === 5 && peek().v === '(') {
+        p++;
         for (;;) {
-          if (pop() === ',') continue;
-          p--;
+          ws();
+          if (peek() && peek().t === 5 && peek().v === ')') { p++; break; }
           args.push(expr());
-          if (pop() === ',') continue;
-          if (pop() === ')') break;
+          ws();
+          if (peek() && peek().t === 5 && peek().v === ',') { p++; continue; }
+          if (peek() && peek().t === 5 && peek().v === ')') { p++; break; }
           throw new Error('bad args');
         }
       }
-      return call(name, args);
+      return { t: 10, name: tk.v.toUpperCase(), args };
     }
-    throw new Error('bad atom ' + t);
+    throw new Error('unexpected token');
   }
-  function call(name, args) {
-    const A = args.map(a => typeof a === 'string' ? a : +a);
-    if (name === 'SUM') return rng(A[0], g).reduce((s, v) => s + (+v || 0), 0);
-    if (name === 'AVERAGE') { const v = rng(A[0], g); return v.reduce((s, x) => s + (+x || 0), 0) / v.length; }
-    if (name === 'MIN') return Math.min(...rng(A[0], g).map(Number));
-    if (name === 'MAX') return Math.max(...rng(A[0], g).map(Number));
-    if (name === 'ABS') return Math.abs(+A[0]);
-    if (name === 'ROUND') return Math.round((+A[0]) * Math.pow(10, +A[1])) / Math.pow(10, +A[1]);
-    if (name === 'IF') return +A[0] ? A[1] : A[2];
-    if (name === 'CONCAT') return A.join('');
-    throw new Error('#NAME?');
+  const out = [];
+  ws();
+  while (p < ts.length) { out.push(expr()); ws(); }
+  return out;
+}
+const err = v => ({ err: v });
+const num = v => (typeof v === 'number' ? v : err('#VALUE!'));
+function ev(node, g) {
+  switch (node.t) {
+    case 8: return node.v;
+    case 9: {
+      const c = g[node.r] && g[node.r][node.c];
+      return c === undefined ? err('#REF!') : c.v;
+    }
+    case 7: {
+      const l = ev(node.l, g), r = ev(node.r, g);
+      if (l.err || r.err) return err(l.err || r.err);
+      if (node.op === '+') return num(l) + num(r);
+      if (node.op === '-') return num(l) - num(r);
+      if (node.op === '*') return num(l) * num(r);
+      if (node.op === '/') { const d = num(r); return d === 0 ? err('#DIV/0!') : num(l) / d; }
+      if (node.op === '^') return Math.pow(num(l), num(r));
+      return err('#VALUE!');
+    }
+    case 10: {
+      const a = node.args.map(x => ev(x, g));
+      if (a.some(x => x.err)) return err(a.find(x => x.err).err);
+      const n = a.map(num);
+      const nm = node.name;
+      if (nm === 'SUM') return n.reduce((x, y) => x + y, 0);
+      if (nm === 'AVERAGE') return n.length ? n.reduce((x, y) => x + y, 0) / n.length : err('#DIV/0!');
+      if (nm === 'MIN') return Math.min(...n);
+      if (nm === 'MAX') return Math.max(...n);
+      if (nm === 'ABS') return Math.abs(n[0]);
+      if (nm === 'ROUND') return Math.round((n[0] + (n[1] >= 0 ? 1e-9 : -1e-9)) * Math.pow(10, n[1] || 0)) / Math.pow(10, n[1] || 0);
+      if (nm === 'IF') return n[0] ? n[1] : n[2];
+      if (nm === 'CONCAT') return a.map(x => typeof x === 'string' ? x : String(x)).join('');
+      return err('#NAME?');
+    }
   }
-  const v = expr();
-  if (p < toks.length) throw new Error('leftover');
-  return v;
+  return err('#ERROR!');
 }
-function fmt(v) {
-  if (typeof v === 'string') return v;
-  if (!isFinite(v)) return '#NUM!';
-  return String(Math.round(v * 1e9) / 1e9);
+function colName(n) {
+  let s = '';
+  for (; n > 0; n = fl((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
+  return s;
 }
-const files = readdirSync(I).filter(f => f.endsWith('.txt')).sort();
-for (const f of files) {
-  const lines = readFileSync(join(I, f), 'utf8').split('\n');
-  const g = [];
-  for (let r = 0; r < lines.length; r++) {
+function run(src) {
+  const lines = src.split('\n');
+  const grid = [];
+  for (let r = 1; r <= lines.length; r++) {
+    const line = lines[r - 1] || '';
+    const cells = {};
     const row = [];
-    const cells = lines[r].split('\t');
-    for (let c = 0; c < cells.length; c++) {
-      const t = cells[c] ?? '';
-      const toks = refs(t);
-      if (!toks) { row.push(t); continue; }
-      try { row.push(ev(toks, g)); }
-      catch (e) { row.push(e.message.startsWith('#') ? e.message : '#ERR!'); }
+    let m, re = /([A-Z]+)(\d+)\s*=\s*(.*)/g;
+    while ((m = re.exec(line))) {
+      const c = m[1].charCodeAt(0) - 64;
+      const val = ev(parse(m[3])[0], { [ +m[2] ]: { [c]: { v: 0 } } });
+      cells[c] = val;
     }
-    g.push(row);
+    for (let c = 1; c <= 26; c++) row.push(cells[c] === undefined ? '' : (cells[c].err ? cells[c].err : String(cells[c])));
+    grid.push(row);
   }
-  mkdirSync(join(O, f.replace(/\.txt$/, '')), { recursive: true });
-  writeFileSync(join(O, f.replace(/\.txt$/, '.csv')), g.map(r => r.join('\t')).join('\n') + '\n');
+  return grid.map(r => r.join('\t')).join('\n');
+}
+mkdirSync(O, { recursive: true });
+const dirs = readdirSync(I).filter(d => /^i\d+$/.test(d)).sort();
+for (const d of dirs) {
+  const src = readFileSync(join(I, d, 'workbook.txt'), 'utf8');
+  writeFileSync(join(O, d + '.txt'), run(src) + '\n');
 }
