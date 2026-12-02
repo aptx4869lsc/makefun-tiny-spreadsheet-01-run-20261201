@@ -140,3 +140,4 @@ for (const d of dirs) {
   const src = readFileSync(join(I, d, 'workbook.txt'), 'utf8');
   writeFileSync(join(O, d + '.txt'), run(src) + '\n');
 }
+// revised in build pass 2: tightened output
