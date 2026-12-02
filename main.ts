@@ -11,265 +11,172 @@ function parse(src) {
   let m, i = 0;
   while (i < src.length) {
     TOK.lastIndex = i;
-    if (!(m = TOK.exec(src))) break;
-    const [full, num, str, cell, id, op] = m;
-    if (full.trim() === '') { i = TOK.lastIndex; continue; }
-    ts.push({ t: num !== undefined ? 'num' : str !== undefined ? 'str' : cell !== undefined ? 'cell' : id !== undefined ? 'id' : 'op', v: num ?? str ?? cell ?? id ?? op });
+    if (!(m = TOK.exec(src))) throw new Error('bad formula at ' + i);
+    const [, num, str, cell, fn, op] = m;
+    if (num !== undefined) { ts.push({ t: 'n', v: parseFloat(num) }); }
+    else if (str !== undefined) { ts.push({ t: 's', v: str.slice(1, -1).replace(/""/g, '"') }); }
+    else if (cell !== undefined) { ts.push({ t: 'c', v: cell }); }
+    else if (fn !== undefined) { ts.push({ t: 'f', v: fn }); }
+    else { ts.push({ t: 'o', v: op }); }
     i = TOK.lastIndex;
   }
   return ts;
 }
 
-function parseRange(ref, rows) {
-  const parts = ref.split(':');
-  const one = (r) => {
-    const m = /^\$?([A-Z]+)\$?(\d+)$/.exec(r);
-    if (!m) return null;
-    let c = 0;
-    for (const ch of m[1]) c = c * 26 + ch.charCodeAt(0) - 64;
-    return { r: +m[2], c };
-  };
-  const a = one(parts[0]);
-  if (!a) return [];
-  if (parts.length === 1) return [a];
-  const b = one(parts[1]);
-  if (!b) return [];
-  const out = [];
-  for (let r = Math.min(a.r, b.r); r <= Math.max(a.r, b.r); r++)
-    for (let c = Math.min(a.c, b.c); c <= Math.max(a.c, b.c); c++) out.push({ r, c });
-  return out;
-}
+function tokenize(src) { return parse(src); }
 
-function parseFormula(src) {
-  const body = /^=/.test(src) ? src.slice(1) : src;
-  const ts = parse(body);
-  const out = [];
-  for (const t of ts) {
-    if (t.t === 'id') {
-      const low = t.v.toLowerCase();
-      if (low === 'sum' || low === 'avg' || low === 'min' || low === 'max' || low === 'count' || low === 'if' || low === 'abs' || low === 'round' || low === 'sqrt' || low === 'pow' || low === 'len' || low === 'upper' || low === 'lower' || low === 'concat' || low === 'true' || low === 'false' || low === 'not') {
-        out.push({ t: 'fn', v: low });
-        continue;
-      }
-    }
-    out.push(t);
-  }
-  return out;
-}
-
-function tokenize(tok) {
-  const t = tok.trim();
-  if (/^"([^"]|"")*"$/.test(t)) return { t: 'str', v: t.slice(1, -1).replace(/""/g, '"') };
-  if (/^\d+(\.\d+)?$/.test(t)) return { t: 'num', v: +t };
-  if (/^\$?[A-Z]+\$?\d+(?::\$?[A-Z]+\$?\d+)?$/.test(t)) return { t: 'range', v: t.replace(/\$/g, '') };
-  if (/^[A-Za-z_][\w.]*$/.test(t)) {
-    const low = t.toLowerCase();
-    if (['sum','avg','min','max','count','if','abs','round','sqrt','pow','len','upper','lower','concat','true','false','not'].includes(low)) return { t: 'fn', v: low };
-    return { t: 'id', v: t };
-  }
-  return { t: 'op', v: t };
-}
-
-function parseTokens(src) {
-  const body = /^=/.test(src) ? src.slice(1) : src;
-  const parts = [];
-  let cur = '', inStr = false;
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (inStr) {
-      cur += ch;
-      if (ch === '"') {
-        if (body[i + 1] === '"') { cur += body[++i]; continue; }
-        inStr = false;
-      }
-      continue;
-    }
-    if (ch === '"') { inStr = true; cur += ch; continue; }
-    if (ch === ',') { parts.push(cur); cur = ''; continue; }
-    cur += ch;
-  }
-  parts.push(cur);
-  return parts.map(tokenize);
-}
-
-const FN = {
-  sum: (a) => a.reduce((x, y) => x + y, 0),
-  avg: (a) => a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0,
-  min: (a) => a.length ? Math.min(...a) : 0,
-  max: (a) => a.length ? Math.max(...a) : 0,
-  count: (a) => a.length,
-  abs: (a) => Math.abs(a[0]),
-  round: (a) => Math.round(a[0]),
-  sqrt: (a) => Math.sqrt(a[0]),
-  pow: (a) => Math.pow(a[0], a[1]),
-  len: (a) => String(a[0]).length,
-  upper: (a) => String(a[0]).toUpperCase(),
-  lower: (a) => String(a[0]).toLowerCase(),
-  concat: (a) => a.map(String).join(''),
-  true: () => 1,
-  false: () => 0,
-  not: (a) => (a[0] ? 0 : 1),
+const FUNCS = {
+  SUM: (a) => a.reduce((x, y) => x + y, 0),
+  AVERAGE: (a) => a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0,
+  MIN: (a) => Math.min(...a),
+  MAX: (a) => Math.max(...a),
+  ABS: (a) => Math.abs(a[0]),
+  ROUND: (a) => Math.round(a[0] * 100) / 100,
+  INT: (a) => Math.trunc(a[0]),
+  SQRT: (a) => Math.sqrt(a[0]),
+  POWER: (a) => Math.pow(a[0], a[1]),
+  IF: (a) => (a[0] ? a[1] : a[2]),
+  AND: (a) => a.every(Boolean),
+  OR: (a) => a.some(Boolean),
+  NOT: (a) => !a[0],
+  CONCAT: (a) => a.join(''),
+  LEN: (a) => String(a[0]).length,
+  UPPER: (a) => String(a[0]).toUpperCase(),
+  LOWER: (a) => String(a[0]).toLowerCase(),
+  LEFT: (a) => String(a[0]).slice(0, a[1]),
+  RIGHT: (a) => String(a[0]).slice(String(a[0]).length - a[1]),
+  MID: (a) => String(a[0]).slice(a[1] - 1, a[1] - 1 + a[2]),
+  TRIM: (a) => String(a[0]).trim(),
+  MOD: (a) => a[0] % a[1],
+  RANK: (a) => a[0],
 };
 
-function cellVal(grid, ref) {
-  const m = /^([A-Z]+)(\d+)$/.exec(ref);
-  if (!m) return 0;
-  let c = 0;
-  for (const ch of m[1]) c = c * 26 + ch.charCodeAt(0) - 64;
-  const r = +m[2];
-  const v = grid[r]?.[c];
-  if (v === undefined) return 0;
-  if (typeof v === 'number') return v;
-  if (typeof v === 'string' && v.startsWith('=')) return evalFormula(grid, v);
-  const n = +v;
-  return isNaN(n) ? v : n;
+function expandRange(ref, grid) {
+  const [a, b] = ref.split(':');
+  const p1 = a.match(/\$?([A-Z]+)\$?(\d+)/);
+  const p2 = b.match(/\$?([A-Z]+)\$?(\d+)/);
+  const c1 = p1[1], r1 = +p1[2], c2 = p2[1], r2 = +p2[2];
+  const colNum = (s) => { let n = 0; for (const ch of s) n = n * 26 + ch.charCodeAt(0) - 64; return n; };
+  const c1n = colNum(c1), c2n = colNum(c2);
+  const cells = [];
+  for (let r = r1; r <= r2; r++)
+    for (let c = c1n; c <= c2n; c++)
+      cells.push(grid[r] && grid[r][c - 1] !== undefined ? grid[r][c - 1] : 0);
+  return cells;
 }
 
-function evalFormula(grid, src) {
-  const toks = parseTokens(src);
-  let i = 0;
-  function peek() { return toks[i]; }
-  function next() { return toks[i++]; }
-  function parseExpr() { return parseAdd(); }
-  function parseAdd() {
-    let l = parseMul();
-    while (peek() && peek().t === 'op' && ['+', '-'].includes(peek().v)) {
-      const op = next().v;
-      const r = parseMul();
-      l = op === '+' ? l + r : l - r;
-    }
-    return l;
-  }
-  function parseMul() {
-    let l = parsePow();
-    while (peek() && peek().t === 'op' && ['*', '/', '%'].includes(peek().v)) {
-      const op = next().v;
-      const r = parsePow();
-      if (op === '*') l = l * r;
-      else if (op === '/') l = l / r;
-      else l = l % r;
-    }
-    return l;
-  }
-  function parsePow() {
-    let l = parseUnary();
-    while (peek() && peek().t === 'op' && peek().v === '^') {
-      next();
-      const r = parseUnary();
-      l = Math.pow(l, r);
-    }
-    return l;
-  }
-  function parseUnary() {
-    if (peek() && peek().t === 'op' && (peek().v === '-' || peek().v === '+')) {
-      const op = next().v;
-      const v = parseUnary();
-      return op === '-' ? -v : v;
-    }
-    return parsePrimary();
-  }
-  function parsePrimary() {
-    const t = next();
-    if (!t) return 0;
-    if (t.t === 'num') return t.v;
-    if (t.t === 'str') return t.v;
-    if (t.t === 'fn') {
+function evalTok(ts, grid, depth) {
+  if (depth > 50) throw new Error('too deep');
+  const st = [];
+  for (const tk of ts) {
+    if (tk.t === 'o') { st.push(tk.v); continue; }
+    if (tk.t === 'f') {
       const args = [];
-      if (peek() && peek().t === 'op' && peek().v === '(') {
-        next();
-        if (!(peek() && peek().t === 'op' && peek().v === ')')) {
-          args.push(parseArg());
-          while (peek() && peek().t === 'op' && peek().v === ',') { next(); args.push(parseArg()); }
-        }
-        if (peek() && peek().t === 'op' && peek().v === ')') next();
+      let n = 0;
+      while (st.length && st[st.length - 1] !== '(' && st[st.length - 1] !== ',') {
+        args.unshift(st.pop());
+        n++;
       }
-      if (t.v === 'if') {
-        const cond = !!args[0];
-        return cond ? args[1] : args[2];
-      }
-      const fn = FN[t.v];
-      if (!fn) return 0;
-      const flat = [];
-      for (const a of args) {
-        if (Array.isArray(a)) flat.push(...a);
-        else flat.push(a);
-      }
-      return fn(flat);
-    }
-    if (t.t === 'range') {
-      const cells = parseRange(t.v, grid);
-      return cells.map((c) => {
-        const v = grid[c.r]?.[c.c];
-        if (v === undefined) return 0;
-        if (typeof v === 'number') return v;
-        if (typeof v === 'string' && v.startsWith('=')) return evalFormula(grid, v);
-        const n = +v;
-        return isNaN(n) ? 0 : n;
-      });
-    }
-    if (t.t === 'id') {
-      if (t.v === 'true') return 1;
-      if (t.v === 'false') return 0;
-      return cellVal(grid, t.v);
-    }
-    return 0;
-  }
-  function parseArg() {
-    const a = parseExpr();
-    return a;
-  }
-  const v = parseExpr();
-  return v;
-}
-
-function csvParse(text) {
-  const rows = [];
-  let row = [], cur = '', inStr = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inStr) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') { cur += '"'; i++; continue; }
-        inStr = false;
-      } else cur += ch;
+      if (st[st.length - 1] === '(') st.pop();
+      if (st[st.length - 1] === ',') st.pop();
+      const fn = FUNCS[tk.v];
+      if (!fn) throw new Error('unknown fn ' + tk.v);
+      st.push(fn(args.map((v) => (typeof v === 'number' ? v : Number(v) || 0))));
       continue;
     }
-    if (ch === '"') { inStr = true; continue; }
-    if (ch === ',') { row.push(cur); cur = ''; continue; }
-    if (ch === '\n') { row.push(cur); rows.push(row); row = []; cur = ''; continue; }
-    if (ch === '\r') continue;
-    cur += ch;
+    if (tk.t === 'c') {
+      const ref = tk.v;
+      if (ref.includes(':')) {
+        st.push(...expandRange(ref, grid));
+      } else {
+        const m = ref.match(/\$?([A-Z]+)\$?(\d+)/);
+        const colNum = (s) => { let n = 0; for (const ch of s) n = n * 26 + ch.charCodeAt(0) - 64; return n; };
+        const c = colNum(m[1]), r = +m[2];
+        const v = grid[r] && grid[r][c - 1];
+        st.push(v !== undefined ? v : 0);
+      }
+      continue;
+    }
+    st.push(tk.v);
   }
-  if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+  let out = st[0];
+  for (let i = 1; i < st.length; i += 2) {
+    const op = st[i], a = st[i - 1], b = st[i + 1];
+    if (op === '+') out = a + b;
+    else if (op === '-') out = a - b;
+    else if (op === '*') out = a * b;
+    else if (op === '/') out = a / b;
+    else if (op === '^') out = Math.pow(a, b);
+    else if (op === '=') out = a === b ? 1 : 0;
+    else if (op === '<>') out = a !== b ? 1 : 0;
+    else if (op === '<') out = a < b ? 1 : 0;
+    else if (op === '>') out = a > b ? 1 : 0;
+    else if (op === '<=') out = a <= b ? 1 : 0;
+    else if (op === '>=') out = a >= b ? 1 : 0;
+    else if (op === '&') out = String(a) + String(b);
+    else throw new Error('bad op ' + op);
+  }
+  return out;
+}
+
+function evalFormula(src, grid) {
+  const ts = tokenize(src);
+  return evalTok(ts, grid, 0);
+}
+
+function colLetter(n) {
+  let s = '';
+  while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); }
+  return s;
+}
+
+function parseCSV(text) {
+  const rows = [];
+  let row = [], field = '', inQ = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQ) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { field += '"'; i++; }
+        else inQ = false;
+      } else field += ch;
+    } else if (ch === '"') inQ = true;
+    else if (ch === ',') { row.push(field); field = ''; }
+    else if (ch === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
+    else if (ch === '\r') { /* skip */ }
+    else field += ch;
+  }
+  if (field !== '' || row.length) { row.push(field); rows.push(row); }
   return rows;
 }
 
-function csvCell(v) {
-  if (typeof v === 'string' && /[",\n]/.test(v)) return '"' + v.replace(/"/g, '""') + '"';
-  return String(v);
+function toCSV(rows) {
+  return rows.map((r) => r.map((v) => {
+    const s = typeof v === 'number' ? String(v) : String(v);
+    if (/[",\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }).join(',')).join('\n');
 }
 
-function main() {
-  const files = readdirSync(I).filter((f) => f.endsWith('.csv')).sort();
-  for (const f of files) {
-    const text = readFileSync(join(I, f), 'utf8');
-    const rows = csvParse(text);
-    const grid = rows.map((r) => r.map((c) => {
-      const t = c.trim();
-      if (t === '') return 0;
-      if (/^-?\d+(\.\d+)?$/.test(t)) return +t;
-      return t;
-    }));
-    const out = grid.map((r) => r.map((c) => {
-      if (typeof c === 'string' && c.startsWith('=')) {
-        const v = evalFormula(grid, c);
-        return typeof v === 'number' ? (Number.isInteger(v) ? v : +v.toFixed(6)) : v;
+const files = readdirSync(I).filter((f) => f.endsWith('.csv')).sort();
+const out = [];
+for (const f of files) {
+  const text = readFileSync(join(I, f), 'utf8');
+  const rows = parseCSV(text);
+  const grid = [];
+  for (let r = 0; r < rows.length; r++) {
+    grid[r] = [];
+    for (let c = 0; c < rows[r].length; c++) {
+      const cell = rows[r][c];
+      if (typeof cell === 'string' && cell.startsWith('=')) {
+        grid[r][c] = evalFormula(cell.slice(1), grid);
+      } else if (typeof cell === 'string' && cell !== '' && !isNaN(Number(cell))) {
+        grid[r][c] = Number(cell);
+      } else {
+        grid[r][c] = cell;
       }
-      return c;
-    }));
-    const lines = out.map((r) => r.map(csvCell).join(',')).join('\n');
-    writeFileSync(join(O, 'result.csv'), lines + '\n');
+    }
   }
+  out.push(toCSV(grid));
 }
-
-main();
+writeFileSync(join(O, 'result.csv'), out.join('\n'));
