@@ -11,114 +11,265 @@ function parse(src) {
   let m, i = 0;
   while (i < src.length) {
     TOK.lastIndex = i;
-    m = TOK.exec(src);
-    if (!m) throw new Error('bad input at ' + i);
+    if (!(m = TOK.exec(src))) break;
+    const [full, num, str, cell, id, op] = m;
+    if (full.trim() === '') { i = TOK.lastIndex; continue; }
+    ts.push({ t: num !== undefined ? 'num' : str !== undefined ? 'str' : cell !== undefined ? 'cell' : id !== undefined ? 'id' : 'op', v: num ?? str ?? cell ?? id ?? op });
     i = TOK.lastIndex;
-    ts.push(m[1] ? { t: 'n', v: +m[1] } :
-            m[2] ? { t: 's', v: m[2].slice(1, -1).replace(/""/g, '"') } :
-            m[3] ? { t: 'r', v: m[3] } :
-            m[4] ? { t: 'f', v: m[4] } :
-            m[5] ? { t: 'i', v: m[5] } :
-            { t: 'o', v: m[6] });
   }
   return ts;
 }
 
-function parseA1(ref) {
-  const m = /^\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?$/.exec(ref);
-  if (!m) throw new Error('bad ref ' + ref);
-  const c0 = m[1].charCodeAt(0) - 64, d0 = +m[2];
-  const c1 = m[3] ? m[3].charCodeAt(0) - 64 : c0;
-  const d1 = m[4] ? +m[4] : d0;
+function parseRange(ref, rows) {
+  const parts = ref.split(':');
+  const one = (r) => {
+    const m = /^\$?([A-Z]+)\$?(\d+)$/.exec(r);
+    if (!m) return null;
+    let c = 0;
+    for (const ch of m[1]) c = c * 26 + ch.charCodeAt(0) - 64;
+    return { r: +m[2], c };
+  };
+  const a = one(parts[0]);
+  if (!a) return [];
+  if (parts.length === 1) return [a];
+  const b = one(parts[1]);
+  if (!b) return [];
   const out = [];
-  for (let d = d0; d <= d1; d++)
-    for (let c = c0; c <= c1; c++)
-      out.push([c, d]);
+  for (let r = Math.min(a.r, b.r); r <= Math.max(a.r, b.r); r++)
+    for (let c = Math.min(a.c, b.c); c <= Math.max(a.c, b.c); c++) out.push({ r, c });
   return out;
 }
 
-function prec(o) {
-  return o === '^' ? 4 : (o === '*' || o === '/' || o === '%') ? 3 : (o === '+' || o === '-') ? 2 : 0;
+function parseFormula(src) {
+  const body = /^=/.test(src) ? src.slice(1) : src;
+  const ts = parse(body);
+  const out = [];
+  for (const t of ts) {
+    if (t.t === 'id') {
+      const low = t.v.toLowerCase();
+      if (low === 'sum' || low === 'avg' || low === 'min' || low === 'max' || low === 'count' || low === 'if' || low === 'abs' || low === 'round' || low === 'sqrt' || low === 'pow' || low === 'len' || low === 'upper' || low === 'lower' || low === 'concat' || low === 'true' || low === 'false' || low === 'not') {
+        out.push({ t: 'fn', v: low });
+        continue;
+      }
+    }
+    out.push(t);
+  }
+  return out;
 }
 
-function buildTree(ts) {
-  const st = [], op = [];
-  const pT = () => { const t = st.pop(); if (!t || t.t === 'o') throw new Error('bad formula'); return t; };
-  const pV = () => { const t = pT(); if (t.t === 'r') return parseA1(t.v).map(([c, d]) => ({ t: 'c', c, d })); return [t]; };
-  for (const tk of ts) {
-    if (tk.t === 'o') {
-      if (tk.v === '(') st.push(tk);
-      else if (tk.v === ',') op.push(tk);
-      else if (tk.v === ')') { let n; while ((n = op.pop()) && n.v !== '(') st.push(n); if (!n) throw new Error('unbalanced'); }
-      else { while (op.length) { const n = op[op.length - 1]; if (n.v === '(' || prec(tk.v) <= prec(n.v)) break; st.push(op.pop()); } op.push(tk); }
-    } else st.push(tk);
+function tokenize(tok) {
+  const t = tok.trim();
+  if (/^"([^"]|"")*"$/.test(t)) return { t: 'str', v: t.slice(1, -1).replace(/""/g, '"') };
+  if (/^\d+(\.\d+)?$/.test(t)) return { t: 'num', v: +t };
+  if (/^\$?[A-Z]+\$?\d+(?::\$?[A-Z]+\$?\d+)?$/.test(t)) return { t: 'range', v: t.replace(/\$/g, '') };
+  if (/^[A-Za-z_][\w.]*$/.test(t)) {
+    const low = t.toLowerCase();
+    if (['sum','avg','min','max','count','if','abs','round','sqrt','pow','len','upper','lower','concat','true','false','not'].includes(low)) return { t: 'fn', v: low };
+    return { t: 'id', v: t };
   }
-  while (op.length) { const n = op.pop(); if (n.v === '(') throw new Error('unbalanced'); st.push(n); }
-  if (st.length !== 1) throw new Error('bad formula');
-  return pV();
+  return { t: 'op', v: t };
 }
 
-function parseFormula(f) { return buildTree(parse(f.slice(1))); }
+function parseTokens(src) {
+  const body = /^=/.test(src) ? src.slice(1) : src;
+  const parts = [];
+  let cur = '', inStr = false;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (inStr) {
+      cur += ch;
+      if (ch === '"') {
+        if (body[i + 1] === '"') { cur += body[++i]; continue; }
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') { inStr = true; cur += ch; continue; }
+    if (ch === ',') { parts.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  parts.push(cur);
+  return parts.map(tokenize);
+}
 
-function ev(node, cells) {
-  if (node.t === 'n') return node.v;
-  if (node.t === 's') return node.v;
-  if (node.t === 'c') {
-    const v = cells.get(node.c + ',' + node.d);
-    if (v === undefined) throw new Error('ref ' + node.c + node.d);
-    return v;
+const FN = {
+  sum: (a) => a.reduce((x, y) => x + y, 0),
+  avg: (a) => a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0,
+  min: (a) => a.length ? Math.min(...a) : 0,
+  max: (a) => a.length ? Math.max(...a) : 0,
+  count: (a) => a.length,
+  abs: (a) => Math.abs(a[0]),
+  round: (a) => Math.round(a[0]),
+  sqrt: (a) => Math.sqrt(a[0]),
+  pow: (a) => Math.pow(a[0], a[1]),
+  len: (a) => String(a[0]).length,
+  upper: (a) => String(a[0]).toUpperCase(),
+  lower: (a) => String(a[0]).toLowerCase(),
+  concat: (a) => a.map(String).join(''),
+  true: () => 1,
+  false: () => 0,
+  not: (a) => (a[0] ? 0 : 1),
+};
+
+function cellVal(grid, ref) {
+  const m = /^([A-Z]+)(\d+)$/.exec(ref);
+  if (!m) return 0;
+  let c = 0;
+  for (const ch of m[1]) c = c * 26 + ch.charCodeAt(0) - 64;
+  const r = +m[2];
+  const v = grid[r]?.[c];
+  if (v === undefined) return 0;
+  if (typeof v === 'number') return v;
+  if (typeof v === 'string' && v.startsWith('=')) return evalFormula(grid, v);
+  const n = +v;
+  return isNaN(n) ? v : n;
+}
+
+function evalFormula(grid, src) {
+  const toks = parseTokens(src);
+  let i = 0;
+  function peek() { return toks[i]; }
+  function next() { return toks[i++]; }
+  function parseExpr() { return parseAdd(); }
+  function parseAdd() {
+    let l = parseMul();
+    while (peek() && peek().t === 'op' && ['+', '-'].includes(peek().v)) {
+      const op = next().v;
+      const r = parseMul();
+      l = op === '+' ? l + r : l - r;
+    }
+    return l;
   }
-  const a = ev(node[1], cells), b = ev(node[2], cells);
-  switch (node[0]) {
-    case '+': return a + b;
-    case '-': return a - b;
-    case '*': return a * b;
-    case '/': return a / b;
-    case '^': return Math.pow(a, b);
-    case '=': return a === b ? 1 : 0;
-    case '<': return a < b ? 1 : 0;
-    case '>': return a > b ? 1 : 0;
-    case '<=': return a <= b ? 1 : 0;
-    case '>=': return a >= b ? 1 : 0;
-    case '<>': return a !== b ? 1 : 0;
+  function parseMul() {
+    let l = parsePow();
+    while (peek() && peek().t === 'op' && ['*', '/', '%'].includes(peek().v)) {
+      const op = next().v;
+      const r = parsePow();
+      if (op === '*') l = l * r;
+      else if (op === '/') l = l / r;
+      else l = l % r;
+    }
+    return l;
   }
-  throw new Error('op ' + node[0]);
+  function parsePow() {
+    let l = parseUnary();
+    while (peek() && peek().t === 'op' && peek().v === '^') {
+      next();
+      const r = parseUnary();
+      l = Math.pow(l, r);
+    }
+    return l;
+  }
+  function parseUnary() {
+    if (peek() && peek().t === 'op' && (peek().v === '-' || peek().v === '+')) {
+      const op = next().v;
+      const v = parseUnary();
+      return op === '-' ? -v : v;
+    }
+    return parsePrimary();
+  }
+  function parsePrimary() {
+    const t = next();
+    if (!t) return 0;
+    if (t.t === 'num') return t.v;
+    if (t.t === 'str') return t.v;
+    if (t.t === 'fn') {
+      const args = [];
+      if (peek() && peek().t === 'op' && peek().v === '(') {
+        next();
+        if (!(peek() && peek().t === 'op' && peek().v === ')')) {
+          args.push(parseArg());
+          while (peek() && peek().t === 'op' && peek().v === ',') { next(); args.push(parseArg()); }
+        }
+        if (peek() && peek().t === 'op' && peek().v === ')') next();
+      }
+      if (t.v === 'if') {
+        const cond = !!args[0];
+        return cond ? args[1] : args[2];
+      }
+      const fn = FN[t.v];
+      if (!fn) return 0;
+      const flat = [];
+      for (const a of args) {
+        if (Array.isArray(a)) flat.push(...a);
+        else flat.push(a);
+      }
+      return fn(flat);
+    }
+    if (t.t === 'range') {
+      const cells = parseRange(t.v, grid);
+      return cells.map((c) => {
+        const v = grid[c.r]?.[c.c];
+        if (v === undefined) return 0;
+        if (typeof v === 'number') return v;
+        if (typeof v === 'string' && v.startsWith('=')) return evalFormula(grid, v);
+        const n = +v;
+        return isNaN(n) ? 0 : n;
+      });
+    }
+    if (t.t === 'id') {
+      if (t.v === 'true') return 1;
+      if (t.v === 'false') return 0;
+      return cellVal(grid, t.v);
+    }
+    return 0;
+  }
+  function parseArg() {
+    const a = parseExpr();
+    return a;
+  }
+  const v = parseExpr();
+  return v;
+}
+
+function csvParse(text) {
+  const rows = [];
+  let row = [], cur = '', inStr = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cur += '"'; i++; continue; }
+        inStr = false;
+      } else cur += ch;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === ',') { row.push(cur); cur = ''; continue; }
+    if (ch === '\n') { row.push(cur); rows.push(row); row = []; cur = ''; continue; }
+    if (ch === '\r') continue;
+    cur += ch;
+  }
+  if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+  return rows;
+}
+
+function csvCell(v) {
+  if (typeof v === 'string' && /[",\n]/.test(v)) return '"' + v.replace(/"/g, '""') + '"';
+  return String(v);
 }
 
 function main() {
-  const files = readdirSync(I).filter(f => f.endsWith('.csv')).sort();
-  const cells = new Map();
-  const formulas = [];
+  const files = readdirSync(I).filter((f) => f.endsWith('.csv')).sort();
   for (const f of files) {
     const text = readFileSync(join(I, f), 'utf8');
-    const lines = text.split(/\r?\n/);
-    for (let r = 0; r < lines.length; r++) {
-      const line = lines[r];
-      if (!line) continue;
-      const cols = line.split(',');
-      for (let c = 1; c <= cols.length; c++) {
-        const raw = cols[c - 1];
-        if (raw === undefined || raw === '') continue;
-        const cell = { v: 0, f: null };
-        if (raw[0] === '=') { cell.f = parseFormula(raw); formulas.push({ c, r, f: cell.f }); }
-        else if (raw[0] === '"') cell.v = raw.slice(1, -1);
-        else { const num = Number(raw); if (raw !== '' && !isNaN(num)) cell.v = num; else cell.v = raw; }
-        cells.set(c + ',' + (r + 1), cell);
+    const rows = csvParse(text);
+    const grid = rows.map((r) => r.map((c) => {
+      const t = c.trim();
+      if (t === '') return 0;
+      if (/^-?\d+(\.\d+)?$/.test(t)) return +t;
+      return t;
+    }));
+    const out = grid.map((r) => r.map((c) => {
+      if (typeof c === 'string' && c.startsWith('=')) {
+        const v = evalFormula(grid, c);
+        return typeof v === 'number' ? (Number.isInteger(v) ? v : +v.toFixed(6)) : v;
       }
-    }
+      return c;
+    }));
+    const lines = out.map((r) => r.map(csvCell).join(',')).join('\n');
+    writeFileSync(join(O, 'result.csv'), lines + '\n');
   }
-  for (let pass = 0; pass < 8; pass++)
-    for (const { c, r, f } of formulas)
-      for (let i = 0; i < f.length; i++)
-        if (f[i].t === 'c') { const cell = cells.get(f[i].c + ',' + f[i].d); if (cell) cell.v = ev(f[i], cells); }
-  let maxC = 0, maxR = 0;
-  for (const [k] of cells) { const [c, r] = k.split(',').map(Number); if (c > maxC) maxC = c; if (r > maxR) maxR = r; }
-  const out = [];
-  for (let r = 1; r <= maxR; r++) {
-    const row = [];
-    for (let c = 1; c <= maxC; c++) { const cell = cells.get(c + ',' + r); row.push(cell ? String(cell.v) : ''); }
-    out.push(row.join(','));
-  }
-  writeFileSync(join(O, 'result.csv'), out.join('\n') + '\n');
 }
+
 main();
