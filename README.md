@@ -10,5 +10,4 @@ node --experimental-strip-types main.ts
 
 Reads each `iNNN/workbook.txt` under the input directory, evaluates the
 cells (formulas, ranges, SUM/AVERAGE/MIN/MAX/ABS/ROUND/IF/CONCAT, errors,
-circular refs), and writes `iNNN/values.txt` under the output directory.
-Deterministic: same input yields byte-identical output.
+cycles), and writes `iNNN/values.txt` under the output directory.
