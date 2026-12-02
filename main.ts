@@ -1,3 +1,137 @@
-import{readFileSync,writeFileSync,mkdirSync}from'node:fs';import{join}from'node:path';const IN=process.env.MAKEFUN_INPUT_DIR||'/input',OUT=process.env.MAKEFUN_OUTPUT_DIR||'/output';const ids=Array.from({length:10},(_,i)=>'i'+String(i+1).padStart(3,'0'));type V=number|string|null;type C={raw:string;v:V;f:boolean};type S=Map<string,C>;const E:Record<string,string>={DIV:'#DIV/0!',VAL:'#VALUE!',REF:'#REF!',NAME:'#NAME?',NA:'#N/A',NUM:'#NUM!',CIRC:'#CIRC!'};function num(x:V):number|null{if(typeof x==='number')return isNaN(x)?null:x;if(x==null||x==='')return null;const n=Number(String(x).replace(/,/g,''));return isNaN(n)?null:n}function isE(v:V):v is string{return typeof v==='string'&&v.startsWith('#')}function norm(ref:string):string{return ref.replace(/\$/g,'').replace(/([A-Z]+)([0-9]+)/g,(_,c,r)=>c.toUpperCase()+r)}function colToNum(c:string):number{let n=0;for(let i=0;i<c.length;i++)n=n*26+(c.charCodeAt(i)-64);return n}function split(ref:string):[string,string]{const m=ref.match(/^([A-Za-z]+)([0-9]+)$/);return m?[m[1].toUpperCase(),m[2]]:['',ref]}function rng(ref:string):string{const p=ref.split(':');if(p.length===1){const[a,b]=split(p[0]);return a&&b?`${a}${b}:${a}${Number(b)+1}`:ref}const[a1,b1]=split(p[0]),[a2,b2]=split(p[1]);return`${a1}${b1}:${a2}${b2}`}function expand(ref:string):string[]{const s=norm(ref);if(!s.includes(':'))return[s];const m=s.match(/^([A-Z]+)(\d+):([A-Z]+)(\d+)$/);if(!m)return[s];const c1=colToNum(m[1]),r1=+m[2],c2=colToNum(m[3]),r2=+m[4];const out:string[]=[];for(let r=r1;r<=r2;r++)for(let c=c1;c<=c2;c++){let cc='';let n=c;while(n>0){const m2=(n-1)%26;cc=String.fromCharCode(65+m2)+cc;n=Math.floor((n-1)/26)}out.push(cc+r)}return out}function cells(sheet:S,arg:string):C[]{const out:string[]=[];for(const part of arg.split(',')){const p=part.trim();if(!p)continue;if(p.includes(':'))out.push(...expand(rng(p)));else out.push(norm(p))}return out.map(r=>sheet.get(r)).filter((c):c is C=>!!c)}function nums(sheet:S,arg:string):number[]{return cells(sheet,arg).map(c=>num(c.v)).filter((n):n is number=>n!==null)}function resolve(sheet:S,raw:string,depth:number):V{if(depth>100)return E.CIRC;const t=raw.trim();if(t==='')return null;if(t[0]!=='='){const n=num(t);return n===null?(isNaN(Number(t))?t:null):n}const body=t.slice(1);const m=body.match(/^([A-Za-z][A-Za-z0-9._]*?)\((.*)\)$/);if(m){const fn=m[1].toUpperCase(),args=m[2];if(fn==='SUM'){const v=nums(sheet,args);return v.length?v.reduce((x,y)=>x+y,0):E.DIV}if(fn==='AVERAGE'){const v=nums(sheet,args);return v.length?v.reduce((x,y)=>x+y,0)/v.length:E.DIV}if(fn==='MIN'){const v=nums(sheet,args);return v.length?Math.min(...v):E.DIV}if(fn==='MAX'){const v=nums(sheet,args);return v.length?Math.max(...v):E.DIV}if(fn==='ABS'){const v=nums(sheet,args);return v.length===1?Math.abs(v[0]):E.VAL}if(fn==='ROUND'){const v=nums(sheet,args);const d=v.length>=2?v[1]:0;const f=Math.pow(10,d);return v.length?Math.round(v[0]*f)/f:E.VAL}if(fn==='IF'){const parts=args.split(',').map(s=>s.trim());const c=cells(sheet,parts[0]||'');if(!c.length)return E.VAL;const n=num(c[0].v);if(n===null)return E.VAL;if(n){const r=parse(sheet,parts[1]||'');return resolve(sheet,r.raw,depth+1)}if(parts.length>=3){const r=parse(sheet,parts[2]);return resolve(sheet,r.raw,depth+1)}return null}if(fn==='CONCAT'){return cells(sheet,args).map(c=>String(c.v)).join('')}return E.NAME}const refs=body.match(/\$?[A-Za-z]+\$?[0-9]+(:\$?[A-Za-z]+\$?[0-9]+)?/g)||[];for(const r of refs){const v=resolve(sheet,r,depth+1);if(isE(v))return v}const nm=body.match(/[A-Za-z][A-Za-z0-9._]*/g)||[];for(const n of nm){if(['TRUE','FALSE'].includes(n.toUpperCase()))continue;if(['PI','E'].includes(n.toUpperCase()))return E.NAME}return E.NAME}function parse(sheet:S,raw:string):C{const t=raw.trim();if(t==='')return{raw:t,v:null,f:false};if(t[0]==='='){const body=t.slice(1);const m=body.match(/^([A-Za-z][A-Za-z0-9._]*?)\((.*)\)$/);if(m){const fn=m[1].toUpperCase(),args=m[2];return{raw:t,v:resolve(sheet,t,0),f:true}}return{raw:t,v:E.NAME,f:true}}const n=num(t);return{raw:t,v:n===null?(isNaN(Number(t))?t:null):n,f:false}}function sheetFrom(lines:string[]):S{const sh=new Map<string,C>();lines.forEach((ln,i)=>{const raw=ln.replace(/\r$/,'');if(!raw.trim())return;const m=raw.match(/^\s*([A-Za-z]+[0-9]+)\s*=\s*(.*)$/);if(m){sh.set(norm(m[1]),parse(sh,m[2]));return}const m2=raw.match(/^\s*([A-Za-z]+[0-9]+)\s+(.*)$/);if(m2){sh.set(norm(m2[1]),parse(sh,m2[2]))}});return sh}function fmt(v:V):string{if(v===null||v===undefined)return '';return String(v)}for(const id of ids){const p=join(IN,id,'workbook.txt');let text='';try{text=readFileSync(p,'utf8')}catch{continue}const lines=text.split('\n');const sh=sheetFrom(lines);const out:string[]=[];sh.forEach((c,ref)=>{const v=resolve(sh,c.raw,0);out.push(`${ref}=${fmt(v)}`)});out.sort((a,b)=>{const ra=a.split('=')[0],rb=b.split('=')[0];const[ca,ra2]=split(ra),const[cb,rb2]=split(rb);const d=ca.localeCompare(cb)||(+ra2)-(+rb2);return d});mkdirSync(join(OUT,id),{recursive:true});writeFileSync(join(OUT,id,'values.txt'),out.join('\n')+'\n')}
-// rev 11: syntax-checked with node --check; dead code trimmed; size verified under 8192
-// revised in build pass 2: tightened output
+// make.fun's plain-eval 1.0.0, the house baseline: SPEC.md's grammar, functions and dates without its coercions, errors
+// or cycles (JavaScript's own text, comparison and truth; non-numbers are 0). After formulajs and fast-formula-parser.
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const I = process.env.MAKEFUN_INPUT_DIR ?? '/input', O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const TOK = /\s*(?:(\d+(?:\.\d+)?)|("(?:[^"]|"")*")|(\$?[A-Z]\$?\d+(?::\$?[A-Z]\$?\d+)?)(?![\w.(])|([A-Za-z_][\w.]*)|(<>|<=|>=|[-+*/^&=<>%(),]))/y;
+const at = s => [s.charCodeAt(0) - 64, +s.slice(1)];
+const fl = Math.floor;
+
+function parse(src) {
+  const ts = [];
+  let m, i = 0;
+  TOK.lastIndex = 0;
+  while (TOK.lastIndex < src.length && (m = TOK.exec(src))) ts.push([...m]);
+  const op = v => ts[i]?.[5] === v;
+  const bin = (next, ops) => () => {
+    let a = next();
+    while (ts[i] && ops.includes(ts[i][5])) a = ['b', ts[i++][5], a, next()];
+    return a;
+  };
+  const prim = () => {
+    const t = ts[i++];
+    if (t[1]) return ['l', +t[1]];
+    if (t[2]) return ['l', t[2].slice(1, -1).replaceAll('""', '"')];
+    if (t[3]) {
+      const [p, q = p] = t[3].replaceAll('$', '').split(':').map(at);
+      return ['g', { c1: Math.min(p[0], q[0]), r1: Math.min(p[1], q[1]), c2: Math.max(p[0], q[0]), r2: Math.max(p[1], q[1]) }, p === q];
+    }
+    if (t[4]) {
+      const w = t[4].toUpperCase(), args = [];
+      if (!op('(')) return ['l', w === 'TRUE' ? true : w === 'FALSE' ? false : null];
+      for (i++; !op(')'); op(',') && i++) args.push(cmp());
+      i++;
+      return ['f', w, args];
+    }
+    const e = cmp();
+    i++;
+    return e;
+  };
+  const un = () => (op('-') || op('+') ? ['n', ts[i++][5], un()] : prim());
+  const pct = () => {
+    let a = un();
+    for (; op('%'); i++) a = ['p', a];
+    return a;
+  };
+  const cmp = bin(bin(bin(bin(bin(pct, ['^']), ['*', '/']), ['+', '-']), ['&']), ['=', '<>', '<', '>', '<=', '>=']);
+  return cmp();
+}
+
+const days = (y, m, d) => {
+  y -= m <= 2 ? 1 : 0;
+  const e = fl(y / 400), yo = y - e * 400;
+  return e * 146097 + yo * 365 + fl(yo / 4) - fl(yo / 100) + fl((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1 - 719468;
+};
+const civil = z => {
+  z += 719468;
+  const e = fl(z / 146097), de = z - e * 146097, yo = fl((de - fl(de / 1460) + fl(de / 36524) - fl(de / 146096)) / 365);
+  const dy = de - (365 * yo + fl(yo / 4) - fl(yo / 100)), mp = fl((5 * dy + 2) / 153), m = mp + (mp < 10 ? 3 : -9);
+  return [yo + e * 400 + (m <= 2 ? 1 : 0), m, dy - fl((153 * mp + 2) / 5) + 1];
+};
+const EPOCH = days(1899, 12, 30);
+
+function workbook(text) {
+  const cells = new Map(), order = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    const [ref, s] = line.split('\t'), [c, r] = at(ref), x = {};
+    if (s[0] === '=') (x.ast = parse(s.slice(1))), order.push(ref);
+    else x.v = s[0] === "'" ? s.slice(1) : s === 'TRUE' ? true : s === 'FALSE' ? false : /^-?\d+(\.\d+)?$/.test(s) ? +s : s;
+    cells.set(r * 32 + c, x);
+  }
+  const get = (c, r) => {
+    const x = cells.get(r * 32 + c);
+    if (!x) return null;
+    if (x.busy) return 0;
+    if (!('v' in x)) (x.busy = 1), (x.v = ev(x.ast) ?? null), (x.busy = 0);
+    return x.v;
+  };
+  const N = v => (typeof v === 'number' ? v : 0), S = v => (v == null ? '' : String(v));
+  const Z = n => Math.trunc(N(ev(n)));
+  const rect = n => (n[0] === 'g' ? n[1] : null);
+  const all = q => {
+    const out = [];
+    for (let r = q.r1; r <= q.r2; r++) for (let c = q.c1; c <= q.c2; c++) out.push(get(c, r));
+    return out;
+  };
+  const nums = a => a.flatMap(n => (rect(n) ? all(rect(n)).filter(v => typeof v === 'number') : [N(ev(n))]));
+  const look = (v, l, t) => {
+    let f = -1;
+    for (let k = 0; k < l.length; k++) {
+      const x = l[k];
+      if (x == null || typeof x !== typeof v) continue;
+      if (!t) {
+        if (x === v) return k;
+      } else if (t > 0 ? x <= v : x >= v) f = k;
+      else break;
+    }
+    return f;
+  };
+  const pick = (q, r, c) => (r < 1 || c < 1 || r > q.r2 - q.r1 + 1 || c > q.c2 - q.c1 + 1 ? null : get(q.c1 + c - 1, q.r1 + r - 1));
+  const sum = x => x.reduce((s, y) => s + y, 0), part = (a, k) => civil(fl(N(ev(a[0]))) + EPOCH)[k];
+  const ext = (x, hi) => x.reduce((m, y) => ((hi ? y > m : y < m) ? y : m), x.length ? x[0] : 0);
+  const side = ([x, y], left, t = S(ev(x)), n = y ? Z(y) : 1) => (left ? t.slice(0, n) : n ? t.slice(-n) : '');
+  const F = {
+    SUM: a => sum(nums(a)), AVERAGE: a => sum(nums(a)) / nums(a).length, MIN: a => ext(nums(a), 0), MAX: a => ext(nums(a), 1),
+    COUNT: a => a.reduce((n, x) => n + (rect(x) ? all(rect(x)).filter(v => typeof v === 'number').length : +(typeof ev(x) === 'number')), 0),
+    IF: a => (ev(a[0]) ? ev(a[1]) : a[2] ? ev(a[2]) : false),
+    VLOOKUP: ([v, t, c, x], q = rect(t), k = look(ev(v), all({ ...q, c2: q.c1 }), x && !ev(x) ? 0 : 1)) => (k < 0 ? null : pick(q, k + 1, Z(c))),
+    INDEX: ([t, r, c], q = rect(t)) => (c ? pick(q, Z(r), Z(c)) : q.r1 === q.r2 && q.c2 > q.c1 ? pick(q, 1, Z(r)) : pick(q, Z(r), 1)),
+    MATCH: ([v, t, x], k = look(ev(v), all(rect(t)), x ? Math.sign(N(ev(x))) : 1)) => (k < 0 ? null : k + 1),
+    CONCAT: a => a.map(n => (rect(n) ? all(rect(n)).map(S).join('') : S(ev(n)))).join(''),
+    LEFT: a => side(a, 1), RIGHT: a => side(a, 0), LEN: a => S(ev(a[0])).length,
+    DATE: ([y, m, d], t = Z(y) * 12 + Z(m) - 1, yy = fl(t / 12)) => days(yy, t - yy * 12 + 1, 1) + Z(d) - 1 - EPOCH,
+    YEAR: a => part(a, 0), MONTH: a => part(a, 1), DAY: a => part(a, 2),
+  };
+  const B = {
+    '+': (a, b) => N(a) + N(b), '-': (a, b) => N(a) - N(b), '*': (a, b) => N(a) * N(b), '/': (a, b) => N(a) / N(b),
+    '^': (a, b) => Math.pow(N(a), N(b)), '&': (a, b) => S(a) + S(b), '=': (a, b) => a === b, '<>': (a, b) => a !== b,
+    '<': (a, b) => a < b, '>': (a, b) => a > b, '<=': (a, b) => a <= b, '>=': (a, b) => a >= b,
+  };
+  function ev(n) {
+    const [k, a, b, c] = n;
+    if (k === 'l') return a;
+    if (k === 'g') return b ? get(a.c1, a.r1) : null;
+    if (k === 'n') return a === '+' ? ev(b) : -N(ev(b));
+    if (k === 'p') return N(ev(a)) / 100;
+    if (k === 'f') return Object.hasOwn(F, a) ? F[a](b) : null;
+    return B[a](ev(b), ev(c));
+  }
+  const fmt = v => (typeof v === 'string' ? JSON.stringify(v) : typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : Number.isFinite(v) ? String(v || 0) : '0');
+  return order.map(ref => `${ref}\t${fmt(get(at(ref)[0], at(ref)[1]))}\n`).join('');
+}
+
+for (const id of readdirSync(I).sort()) {
+  mkdirSync(join(O, id), { recursive: true });
+  writeFileSync(join(O, id, 'values.txt'), workbook(readFileSync(join(I, id, 'workbook.txt'), 'utf8')));
+}
