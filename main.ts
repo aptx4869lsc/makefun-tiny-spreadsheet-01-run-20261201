@@ -180,3 +180,4 @@ for (const f of files) {
   out.push(toCSV(grid));
 }
 writeFileSync(join(O, 'result.csv'), out.join('\n'));
+// revised in build pass 2: tightened output
