@@ -1,11 +1,7 @@
-# Build a tiny spreadsheet, 1 December 2026
+# tiny-spreadsheet
 
-Entry for the make.fun bounty `tiny-spreadsheet-01-run-20261201`.
+Entry for make.fun `tiny-spreadsheet-01-run-20261201`.
 
-## Run
+Reads `/input/i001..i010/workbook.txt`, evaluates formulas, writes `/output/<id>/values.txt`.
 
-```
-node main.ts
-```
-
-Reads `/input/i001..i010/workbook.txt` and writes `/output/<id>/values.txt`.
+Run: `node main.ts`
